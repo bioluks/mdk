@@ -27311,6 +27311,12 @@ async fn both_advisory_gates_can_be_acknowledged_in_turn() {
         Err(AppError::GroupCatchingUp(_))
     ));
     assert!(client.acknowledge_group_catching_up(&group_id).unwrap());
+    // mdk#2283: the runtime's bounded wait reads the gate's refusal before it
+    // retries; that read ignores and keeps every acknowledgement.
+    assert!(matches!(
+        client.group_change_refusal(&group_id, true),
+        Err(AppError::GroupCatchingUp(_))
+    ));
     assert!(matches!(
         client
             .update_group_profile(&group_id, Some("next"), None)
@@ -27322,11 +27328,19 @@ async fn both_advisory_gates_can_be_acknowledged_in_turn() {
             .acknowledge_group_commit_undelivered(&group_id)
             .unwrap()
     );
+    assert!(matches!(
+        client.group_change_refusal(&group_id, true),
+        Err(AppError::GroupCatchingUp(_))
+    ));
     client
         .update_group_profile(&group_id, Some("next"), None)
         .await
         .unwrap();
     assert!(client.runtime.group_record(&group_id).unwrap().epoch.0 > epoch.0);
+    assert!(matches!(
+        client.group_change_refusal(&group_id, true),
+        Err(AppError::GroupCommitUndelivered(_))
+    ));
 }
 
 /// mdk#2333: a relay that refuses a confirmed commit for good will never carry

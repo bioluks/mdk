@@ -706,6 +706,11 @@ pub(crate) enum AccountWorkerCommand {
         group_id: GroupId,
         respond: oneshot::Sender<Result<bool, AppError>>,
     },
+    GroupChangeRefusal {
+        group_id: GroupId,
+        prepares_commit: bool,
+        respond: oneshot::Sender<Result<(), AppError>>,
+    },
     AcknowledgeGroupCommitUndelivered {
         group_id: GroupId,
         respond: oneshot::Sender<Result<bool, AppError>>,
@@ -7652,6 +7657,20 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
+        AccountWorkerCommand::GroupChangeRefusal {
+            group_id,
+            prepares_commit,
+            respond,
+        } => Box::pin(async move {
+            let _ = respond_diagnosed(
+                shared,
+                storage_permit.as_ref(),
+                respond,
+                client.group_change_refusal(&group_id, prepares_commit),
+                client,
+            );
+            true
+        }),
         AccountWorkerCommand::AcknowledgeGroupCommitUndelivered { group_id, respond } => {
             Box::pin(async move {
                 let _ = respond_diagnosed(
