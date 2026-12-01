@@ -463,6 +463,8 @@ mod migration_0235_openmls_write_epoch;
 mod migration_0236_recovery_route_pacing;
 #[path = "migrations/0237_transport_fanout_schedule.rs"]
 mod migration_0237_transport_fanout_schedule;
+#[path = "migrations/0238_chat_list_agent_session_title.rs"]
+mod migration_0238_chat_list_agent_session_title;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1739,6 +1741,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0237_transport_fanout_schedule",
         suspend_foreign_keys: &[],
         apply: migration_0237_transport_fanout_schedule::apply,
+    },
+    Migration {
+        version: 238,
+        name: "0238_chat_list_agent_session_title",
+        suspend_foreign_keys: &[],
+        apply: migration_0238_chat_list_agent_session_title::apply,
     },
 ];
 
@@ -3081,6 +3089,7 @@ mod tests {
         run(&mut conn, &MIGRATIONS[..77]).unwrap();
         let value = crate::StoredChatPresentation {
             presentation: crate::ConversationPresentation {
+                agent_session: None,
                 title: crate::PresentationText::Literal("Chat".into()),
                 avatar: crate::SelectedAvatar::RemoteImage {
                     url: "https://example.com/avatar.png".into(),
