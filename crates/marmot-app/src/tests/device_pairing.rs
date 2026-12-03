@@ -91,22 +91,28 @@ impl Device {
 /// KeyPackage, sharing one scripted relay.
 fn alice_devices<const N: usize>()
 -> impl Future<Output = (Arc<ScriptedPushRelayClient>, [Device; N])> {
-    boxed(|| alice_devices_settling_after::<N>(0))
+    boxed(|| alice_devices_settling_after::<N>(0, None))
 }
 
 /// [`alice_devices`], with a settlement window of `settlement_ms`.
 async fn alice_devices_settling_after<const N: usize>(
     settlement_ms: u64,
+    external_signer: Option<&TestExternalAccountSigner>,
 ) -> (Arc<ScriptedPushRelayClient>, [Device; N]) {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let dirs: [tempfile::TempDir; N] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
     let home = AccountHome::open(dirs[0].path());
-    let alice_id = home.create_account("alice").unwrap().account_id_hex;
-    let secret = home
-        .load_signing_keys("alice")
-        .unwrap()
-        .secret_key()
-        .to_secret_hex();
+    let (alice_id, phone_account_ref, keys) = if let Some(signer) = external_signer {
+        let account = home
+            .add_external_signer_account(&signer.keys.public_key().to_hex())
+            .unwrap();
+        (account.account_id_hex, account.label, signer.keys.clone())
+    } else {
+        let account = home.create_account("alice").unwrap();
+        let keys = home.load_signing_keys("alice").unwrap();
+        (account.account_id_hex, account.label, keys)
+    };
+    let secret = keys.secret_key().to_secret_hex();
     let mut devices = Vec::with_capacity(N);
     for (index, dir) in dirs.into_iter().enumerate() {
         if index > 0 {
@@ -124,7 +130,17 @@ async fn alice_devices_settling_after<const N: usize>(
         )
         .with_test_relay_client(relay.clone());
         remember_test_member_inbox(&app, &alice_id, "wss://relay.example");
-        let mut client = boxed(|| app.client("alice")).await.unwrap();
+        let account_ref = if index == 0 {
+            if let Some(signer) = external_signer {
+                app.register_external_signer(&phone_account_ref, signer.clone())
+                    .await
+                    .unwrap();
+            }
+            phone_account_ref.as_str()
+        } else {
+            "alice"
+        };
+        let mut client = boxed(|| app.client(account_ref)).await.unwrap();
         boxed(|| published_key_package(&mut client, &relay)).await;
         devices.push(Device {
             _dir: dir,
@@ -3296,7 +3312,7 @@ async fn a_retained_link_commit_that_rolls_back_ends_the_link() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_link_commit_ends_the_link_on_both_devices() {
     let (relay, [mut phone, mut laptop, mut tablet]) =
-        boxed(|| alice_devices_settling_after::<3>(1_500)).await;
+        boxed(|| alice_devices_settling_after::<3>(1_500, None)).await;
     let (group, slot) =
         link_tablet_until_commit(&relay, &mut phone, &mut laptop, &mut tablet).await;
 
@@ -3414,7 +3430,9 @@ async fn linking_is_refused_without_device_groups() {
 /// raises none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_change_in_linking_is_announced_once() {
-    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let signer = TestExternalAccountSigner::new(nostr::prelude::Keys::generate());
+    let (relay, [mut phone, mut laptop]) =
+        boxed(|| alice_devices_settling_after::<2>(0, Some(&signer))).await;
     assert!(phone.client.take_device_link_changed());
     assert!(laptop.client.take_device_link_changed());
     phone.step(&relay).await;
@@ -3424,12 +3442,144 @@ async fn each_change_in_linking_is_announced_once() {
     assert!(laptop.client.take_device_link_changed());
     laptop.op(DeviceLinkOp::Read).await;
     assert!(!laptop.client.take_device_link_changed());
-    phone.step(&relay).await; // request in: a prompt
+    let received = phone.step(&relay).await; // request in: a prompt
     assert!(phone.client.take_device_link_changed());
+    let expected = crate::DeviceLinkAttempt {
+        attempt_id: received.prompts[0].prompt_id.clone(),
+        requested_at: received.prompts[0].requested_at,
+        state: crate::DeviceLinkAttemptState::Pending,
+    };
+    let signer_calls = signer.call_count();
+    let publish_attempts = relay.attempted_event_ids().len();
+    let activity = Some(vec![expected]);
+    assert_eq!(phone.client.device_link_activity(), activity);
+    assert_eq!(phone.client.device_link_activity(), activity);
+    assert_eq!(signer.call_count(), signer_calls);
+    assert_eq!(relay.attempted_event_ids().len(), publish_attempts);
+    assert!(!phone.client.take_device_link_changed());
     laptop.step(&relay).await; // answer in: the code
     assert!(laptop.client.take_device_link_changed());
     laptop.step(&relay).await;
     assert!(!laptop.client.take_device_link_changed());
+}
+
+/// An external signer can leave the Answer pending while the host needs
+/// to show the incoming request. The notice and its read must already work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incoming_link_activity_is_published_while_its_answer_waits_for_the_signer() {
+    let signer = TestExternalAccountSigner::new(nostr::prelude::Keys::generate());
+    let (relay, [phone, mut laptop]) =
+        boxed(|| alice_devices_settling_after::<2>(0, Some(&signer))).await;
+    let Device {
+        _dir, app, client, ..
+    } = phone;
+    let account_label = client.state.label.clone();
+    drop(client);
+    let account_id_hex = signer.keys.public_key().to_hex();
+    let runtime = MarmotAppRuntime::new(app.clone());
+    boxed(|| runtime.reconcile_accounts()).await.unwrap();
+    boxed(|| crate::worker_fences::worker_startup_finished(&runtime, &account_label))
+        .await
+        .unwrap();
+    // Establish the initial interactive view and let the worker finish its
+    // change notifications before subscribing for the incoming request.
+    let initial = boxed(|| runtime.device_link_snapshot(&account_label))
+        .await
+        .unwrap();
+    assert!(initial.prompts.is_empty());
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.device_link_activity(&account_label).await.unwrap(),
+        Some(Vec::new())
+    );
+
+    let before_request = relay.published_event_ids().len();
+    laptop.op(DeviceLinkOp::Start).await;
+    let request = relay.published_events.lock().unwrap()[before_request..]
+        .iter()
+        .find(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+        .expect("the laptop publishes a pairing Request")
+        .clone();
+    let inbound = transport_nostr_adapter::pairing::unwrap_pairing_message(
+        Arc::new(signer.keys.clone()),
+        &request,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        inbound.message,
+        marmot_pairing::PairingMessage::Request(_)
+    ));
+
+    let mut events = runtime.subscribe();
+    let hold = signer.hold_next_pairing_answer();
+    app.inner
+        .relay_plane
+        .route_account_delivery_for_test(cgka_traits::TransportDelivery {
+            account_id: MemberId::new(hex::decode(&account_id_hex).unwrap()),
+            group_id_hint: None,
+            message: request.to_transport_message().unwrap(),
+            received_at: cgka_traits::Timestamp(unix_now_seconds()),
+            source: cgka_traits::TransportDeliverySource {
+                transport: cgka_traits::transport::TransportSource("nostr".into()),
+                plane: cgka_traits::TransportDeliveryPlane::AccountInbox,
+                endpoint: None,
+                subscription_id: None,
+                wire: None,
+            },
+        });
+    tokio::time::timeout(Duration::from_secs(15), hold.entered.notified())
+        .await
+        .expect("the worker begins wrapping the Answer");
+
+    let announced = std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(event, MarmotAppEvent::DeviceLinkChanged {
+            account_id_hex: changed, account_label: label,
+        } if changed == account_id_hex && label == account_label)
+    });
+    let call_counts = || {
+        (
+            signer.call_count(),
+            relay.attempted_events.lock().unwrap().len(),
+            relay
+                .directory_read_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            relay.subscription_attempts.lock().unwrap().len(),
+        )
+    };
+    let before_reads = call_counts();
+    let reads = tokio::time::timeout(Duration::from_secs(5), async {
+        let first = runtime.device_link_activity(&account_label).await.unwrap();
+        let second = runtime.device_link_activity(&account_label).await.unwrap();
+        (first, second)
+    })
+    .await;
+    let after_reads = call_counts();
+    hold.release.notify_one();
+    boxed(|| runtime.shutdown()).await;
+
+    assert!(
+        announced,
+        "the notice must arrive before the signer answers"
+    );
+    let (first, second) = reads.expect("activity reads complete while the signer waits");
+    assert_eq!(first, second);
+    let attempts = first.expect("the worker's activity is available");
+    let [attempt] = attempts.as_slice() else {
+        panic!("expected exactly one incoming attempt");
+    };
+    assert!(!attempt.attempt_id.is_empty());
+    assert_eq!(attempt.requested_at, inbound.created_at);
+    assert_eq!(attempt.state, crate::DeviceLinkAttemptState::Pending);
+    assert_eq!(before_reads, after_reads);
+    let answered = laptop.step(&relay).await;
+    assert!(matches!(
+        answered.new_device,
+        Some(NewDeviceLinkState::Comparing { .. })
+    ));
 }
 
 /// The runtime announces linking when the account's worker opens, and after
@@ -3446,6 +3596,10 @@ async fn the_runtime_announces_linking() {
     let mut events = runtime.subscribe();
     runtime.reconcile_accounts().await.unwrap();
     next_device_link_changed(&mut events, &account_id_hex).await;
+    assert_eq!(
+        runtime.device_link_activity("alice").await.unwrap(),
+        Some(Vec::new())
+    );
 
     let started = runtime.start_device_link("alice").await.unwrap();
     assert_eq!(

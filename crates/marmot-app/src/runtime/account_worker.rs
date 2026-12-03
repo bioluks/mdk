@@ -3025,7 +3025,9 @@ async fn run_app_runtime_account_worker(
                         if client.device_pairing_owed() {
                             client.open_read_state_unit();
                         }
-                        crate::client::boxed(|| client.drive_device_pairing()).await;
+                        drive_pairing_with_notifications(
+                            &mut client, &events, &account_id_hex, &account_label,
+                        ).await;
                         ingested
                     }
                     // receive_next_delivery persisted the loss. The owned
@@ -3703,7 +3705,9 @@ async fn run_app_runtime_account_worker(
                     // A link made here owes device-group maintenance
                     // (mdk#3628).
                     maintenance_due_dirty = true;
-                    crate::client::boxed(|| client.drive_device_pairing()).await;
+                    drive_pairing_with_notifications(
+                        &mut client, &events, &account_id_hex, &account_label,
+                    ).await;
                     if client.device_unlinked() {
                         // Nothing more goes out; the next turn stops the worker.
                         continue 'worker;
@@ -8670,7 +8674,19 @@ fn account_worker_command_future<'a>(
         }),
         AccountWorkerCommand::DeviceLink { op, respond } => {
             crate::client::boxed(move || async move {
-                let result = client.device_link(op).await;
+                let result = client
+                    .device_link_live(
+                        op,
+                        Some(&mut |client| {
+                            publish_device_link_change(
+                                client,
+                                events,
+                                account_id_hex,
+                                account_label,
+                            );
+                        }),
+                    )
+                    .await;
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })
@@ -10566,21 +10582,45 @@ pub(crate) fn publish_device_group_changes(
             },
         );
     }
-    if client.take_device_link_changed() {
-        let _ = emit(
-            Emit::Quiescent(client),
-            events,
-            MarmotAppEvent::DeviceLinkChanged {
-                account_id_hex: account_id_hex.to_owned(),
-                account_label: account_label.to_owned(),
-            },
-        );
-    }
+    publish_device_link_change(client, events, account_id_hex, account_label);
     if client.take_chat_history_imports_changed() {
         let _ = emit(
             Emit::Quiescent(client),
             events,
             MarmotAppEvent::ChatHistoryImportsChanged {
+                account_id_hex: account_id_hex.to_owned(),
+                account_label: account_label.to_owned(),
+            },
+        );
+    }
+}
+
+fn drive_pairing_with_notifications<'a>(
+    client: &'a mut AppClient,
+    events: &'a broadcast::Sender<MarmotAppEvent>,
+    account_id_hex: &'a str,
+    account_label: &'a str,
+) -> impl Future<Output = ()> + 'a {
+    crate::client::boxed(move || async move {
+        client
+            .drive_device_pairing_with_notifications(Some(&mut |client| {
+                publish_device_link_change(client, events, account_id_hex, account_label);
+            }))
+            .await;
+    })
+}
+
+fn publish_device_link_change(
+    client: &mut AppClient,
+    events: &broadcast::Sender<MarmotAppEvent>,
+    account_id_hex: &str,
+    account_label: &str,
+) {
+    if client.take_device_link_changed() {
+        let _ = emit(
+            Emit::Quiescent(client),
+            events,
+            MarmotAppEvent::DeviceLinkChanged {
                 account_id_hex: account_id_hex.to_owned(),
                 account_label: account_label.to_owned(),
             },

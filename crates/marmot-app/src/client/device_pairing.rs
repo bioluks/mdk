@@ -21,7 +21,6 @@
 //! ([`crate::MarmotAppConfig::device_groups`]).
 
 use super::AppClient;
-use crate::AppError;
 
 mod live;
 pub(crate) use live::{DevicePairing, PairingInbox};
@@ -137,6 +136,50 @@ pub enum DeviceLinkPromptState {
     Ended {
         reason: DeviceLinkEndReason,
     },
+}
+
+/// One observed incoming link request, without a comparison code or roster identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceLinkAttempt {
+    /// Opaque, local to the account worker's lifetime. Use to deduplicate notices.
+    pub attempt_id: String,
+    /// When the request arrived, in Unix seconds.
+    pub requested_at: u64,
+    pub state: DeviceLinkAttemptState,
+}
+
+/// Activity a host can display without participating in the pairing exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceLinkAttemptState {
+    Pending,
+    Linking,
+    Linked,
+    CannotLink,
+    Ended { reason: DeviceLinkEndReason },
+}
+
+impl From<&DeviceLinkPrompt> for DeviceLinkAttempt {
+    fn from(prompt: &DeviceLinkPrompt) -> Self {
+        let state = match prompt.state {
+            DeviceLinkPromptState::Preparing
+            | DeviceLinkPromptState::Comparing { .. }
+            | DeviceLinkPromptState::CompetingRequests
+            | DeviceLinkPromptState::RateLimited { .. } => DeviceLinkAttemptState::Pending,
+            DeviceLinkPromptState::Linking => DeviceLinkAttemptState::Linking,
+            DeviceLinkPromptState::Linked | DeviceLinkPromptState::AddedElsewhere { .. } => {
+                DeviceLinkAttemptState::Linked
+            }
+            DeviceLinkPromptState::CannotLink { .. } | DeviceLinkPromptState::TooManyDevices => {
+                DeviceLinkAttemptState::CannotLink
+            }
+            DeviceLinkPromptState::Ended { reason } => DeviceLinkAttemptState::Ended { reason },
+        };
+        Self {
+            attempt_id: prompt.prompt_id.clone(),
+            requested_at: prompt.requested_at,
+            state,
+        }
+    }
 }
 
 /// What Link device sets for the new device.
@@ -293,11 +336,17 @@ pub enum DeviceLinkOp {
 
 impl AppClient {
     /// Apply `op` and return linking as this device now shows it.
+    #[cfg(all(test, feature = "test-policy-overrides"))]
     pub(crate) async fn device_link(
         &mut self,
         op: DeviceLinkOp,
-    ) -> Result<DeviceLinkSnapshot, AppError> {
-        self.device_link_live(op).await
+    ) -> Result<DeviceLinkSnapshot, crate::AppError> {
+        self.device_link_live(op, None).await
+    }
+
+    #[cfg(all(test, feature = "test-policy-overrides"))]
+    pub(crate) async fn drive_device_pairing(&mut self) {
+        self.drive_device_pairing_with_notifications(None).await;
     }
 
     /// Move linking on: read the pairing messages the Welcome peeler split
@@ -305,11 +354,15 @@ impl AppClient {
     /// decide the links this device made, and nudge this device's first
     /// commit in a device group it joined. The worker calls it after each delivery and
     /// on its maintenance tick.
-    pub(crate) async fn drive_device_pairing(&mut self) {
+    pub(crate) async fn drive_device_pairing_with_notifications(
+        &mut self,
+        publish_before_outbox: Option<&mut (dyn FnMut(&mut Self) + Send)>,
+    ) {
         // A device signing out sends only what its sign-out has left
         // (mdk#2628 D67).
         if !self.signing_out() {
-            self.drive_device_pairing_live().await;
+            self.drive_device_pairing_live(crate::unix_now_seconds(), publish_before_outbox)
+                .await;
         }
     }
 
