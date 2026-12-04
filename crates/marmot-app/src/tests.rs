@@ -695,6 +695,9 @@ pub(crate) struct ScriptedPushRelayClient {
     blocked_publish_count: std::sync::atomic::AtomicUsize,
     block_account_subscribe: std::sync::Mutex<Option<Vec<u8>>>,
     block_account_group_subscribe: std::sync::Mutex<Option<Vec<u8>>>,
+    block_subscribe_endpoint: std::sync::Mutex<Option<String>>,
+    block_unsubscribe_endpoint: std::sync::Mutex<Option<String>>,
+    fail_unsubscribe_endpoint: std::sync::Mutex<Option<String>>,
     zero_ack_next_publish: std::sync::atomic::AtomicBool,
     reject_next_publish: std::sync::atomic::AtomicBool,
     fail_publish_unavailable: std::sync::atomic::AtomicBool,
@@ -1132,8 +1135,20 @@ impl ScriptedPushRelayClient {
                 false
             }
         };
+        let block_for_endpoint = self
+            .block_subscribe_endpoint
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|blocked| {
+                subscription
+                    .endpoints()
+                    .iter()
+                    .any(|endpoint| endpoint.as_str() == blocked)
+            });
         let blocked = block_for_account
             || block_for_account_group
+            || block_for_endpoint
             || self
                 .block_next_subscribe
                 .swap(false, std::sync::atomic::Ordering::SeqCst);
@@ -1325,6 +1340,18 @@ impl ScriptedPushRelayClient {
     pub(crate) fn block_next_subscribe(&self) {
         self.block_next_subscribe
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn block_subscribes_for_endpoint(&self, endpoint: Option<&str>) {
+        *self.block_subscribe_endpoint.lock().unwrap() = endpoint.map(str::to_owned);
+    }
+
+    pub(crate) fn block_unsubscribes_for_endpoint(&self, endpoint: Option<&str>) {
+        *self.block_unsubscribe_endpoint.lock().unwrap() = endpoint.map(str::to_owned);
+    }
+
+    pub(crate) fn fail_unsubscribes_for_endpoint(&self, endpoint: Option<&str>) {
+        *self.fail_unsubscribe_endpoint.lock().unwrap() = endpoint.map(str::to_owned);
     }
 
     fn block_and_fail_next_subscribe(&self) {
@@ -1725,11 +1752,39 @@ impl NostrRelayClient for ScriptedPushRelayClient {
 
     async fn unsubscribe(
         &self,
-        _subscription: NostrSubscription,
+        subscription: NostrSubscription,
     ) -> Result<(), cgka_traits::TransportAdapterError> {
         if self
-            .block_next_unsubscribe
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
+            .fail_unsubscribe_endpoint
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|failing| {
+                subscription
+                    .endpoints()
+                    .iter()
+                    .any(|endpoint| endpoint.as_str() == failing)
+            })
+        {
+            return Err(cgka_traits::TransportAdapterError::Subscription(
+                "injected endpoint unsubscribe failure".to_owned(),
+            ));
+        }
+        let block_for_endpoint = self
+            .block_unsubscribe_endpoint
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|blocked| {
+                subscription
+                    .endpoints()
+                    .iter()
+                    .any(|endpoint| endpoint.as_str() == blocked)
+            });
+        if block_for_endpoint
+            || self
+                .block_next_unsubscribe
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
             let released = registered_release(&self.unsubscribe_release);
             self.unsubscribe_started.notify_one();
