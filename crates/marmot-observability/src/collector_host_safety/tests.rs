@@ -4,7 +4,10 @@ use transport_nostr_adapter::tls::test_support::{
     parse_client_hello_groups, read_client_hello_handshake,
 };
 
+/// Pin with an injected resolver under the direct route (this set's tests
+/// that are not about the route itself).
 async fn resolve(endpoint: &str, ips: &[&str]) -> Result<PinnedCollector, CollectorRequestError> {
+    hand_in_direct_http_builder();
     let ips = ips.iter().map(|ip| ip.parse().unwrap()).collect();
     resolve_with(endpoint, |_, _| async { Ok(ips) }).await
 }
@@ -22,10 +25,10 @@ async fn public_https_addresses_are_accepted_and_keep_hostname_port_path_query()
     assert_eq!(pin.url.query(), Some("tenant=one%2Ftwo"));
     assert_eq!(
         pin.addrs,
-        vec![
+        Some(vec![
             "8.8.8.8:8443".parse().unwrap(),
             "[2606:4700:4700::1111]:8443".parse().unwrap()
-        ]
+        ])
     );
 }
 
@@ -84,6 +87,7 @@ async fn unsafe_or_mixed_dns_rejects_every_attempt() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn literal_ips_use_the_same_classifier_without_dns() {
+    hand_in_direct_http_builder();
     for host in [
         "8.8.8.8",
         "[2606:4700:4700::1111]",
@@ -97,7 +101,7 @@ async fn literal_ips_use_the_same_classifier_without_dns() {
         .await
         .unwrap();
         let expected_ip: IpAddr = host.trim_matches(['[', ']']).parse().unwrap();
-        assert_eq!(pin.addrs, vec![SocketAddr::new(expected_ip, 443)]);
+        assert_eq!(pin.addrs, Some(vec![SocketAddr::new(expected_ip, 443)]));
     }
     for host in [
         "10.0.0.1",
@@ -146,6 +150,7 @@ async fn loopback_test_hosts_require_exclusively_loopback_resolution() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_structure_never_resolves() {
+    hand_in_direct_http_builder();
     for endpoint in [
         "http://public.example/",
         "http://10.0.0.1/",
@@ -169,6 +174,7 @@ async fn invalid_structure_never_resolves() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resolution_failures_are_privacy_safe() {
+    hand_in_direct_http_builder();
     let endpoint = "https://sensitive.example/secret?token=secret-query";
     let errors = [
         resolve(endpoint, &[]).await.err().unwrap(),
@@ -191,6 +197,7 @@ async fn resolution_failures_are_privacy_safe() {
 
 #[tokio::test(start_paused = true)]
 async fn resolution_is_deadline_bound() {
+    hand_in_direct_http_builder();
     let start = tokio::time::Instant::now();
     assert!(
         resolve_with("https://collector.example/", |_, _| async {
@@ -204,6 +211,7 @@ async fn resolution_is_deadline_bound() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_attempt_resolves_fresh_and_checks_host_and_port() {
+    hand_in_direct_http_builder();
     let calls = AtomicUsize::new(0);
     let resolver = |host: String, port| {
         assert_eq!(host, "collector.example");
@@ -329,19 +337,35 @@ async fn connect_timeout_bounds_a_stalled_tls_handshake() {
 async fn clients_fail_closed_until_the_first_builder_policy_is_installed() {
     const CHILD: &str = "MDK_COLLECTOR_BUILDER_POLICY_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        let pin = resolve("https://collector.example/v1/metrics", &["8.8.8.8"])
-            .await
-            .unwrap();
-        assert!(pin.build_client().is_err());
-
-        hand_in_http_builder(|_| Err("sensitive proxy configuration"));
-        let error = pin.build_client().unwrap_err();
+        // No route handed in yet: refused before any lookup, so a host that
+        // set a proxy policy never leaks the collector's name to local DNS.
+        let error = resolve_with("https://collector.example/v1/metrics", |_, _| async {
+            panic!("no route handed in: the hostname must not be resolved")
+        })
+        .await
+        .err()
+        .unwrap();
         assert_eq!(error.to_string(), "collector request failed");
         assert_eq!(format!("{error:?}"), "CollectorRequestError");
 
+        hand_in_http_route(|_| Err("sensitive proxy configuration"));
+        assert!(
+            resolve_with("https://collector.example/v1/metrics", |_, _| async {
+                panic!("a refused route must not resolve the hostname locally")
+            })
+            .await
+            .is_err()
+        );
+
         // A later permissive registration cannot replace the original policy.
-        hand_in_http_builder(|builder| Ok(builder.no_proxy()));
-        assert!(pin.build_client().is_err());
+        hand_in_http_route(|_| Ok(None));
+        assert!(
+            resolve_with("https://collector.example/v1/metrics", |_, _| async {
+                Ok(vec!["8.8.8.8".parse().unwrap()])
+            })
+            .await
+            .is_err()
+        );
         return;
     }
     let output = tokio::task::spawn_blocking(|| {

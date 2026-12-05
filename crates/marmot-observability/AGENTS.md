@@ -30,7 +30,7 @@ The code that ships diagnostics off the device (step 6 of the 2026-10 architectu
 - **Every collector client goes through `collector_host_safety`.** It validates every resolved address, pins it,
   disables redirects and system proxies, takes TLS trust from the configured URL, and applies the connect and request
   timeouts; loopback is allowed only for an exact loopback test endpoint. It builds clients through the process-wide
-  `http_builder` `marmot-app` hands in (`hand_in_http_builder`, the process SOCKS5 policy); until then it builds none,
+  route `marmot-app` hands in (`hand_in_http_route`, the process network policy); until then it builds none,
   so nothing dials. `clippy.toml` bans direct reqwest constructors: allow the lint only where a fresh builder goes
   straight into the helper, or in a test fixture. The audit OTLP sender also rejects retired hosts (`host_is_retired`)
   before the helper; product analytics and relay telemetry have no denylist (adding one is its own change). See

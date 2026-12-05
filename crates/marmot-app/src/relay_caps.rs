@@ -148,12 +148,10 @@ impl Nip11Fetch {
         let client = pin
             .build_client_with_timeouts(self.connect_timeout, self.request_timeout)
             .map_err(|_| Nip11Failure::Refused)?;
-        let mut response = client
+        let request = client
             .get(pin.url().clone())
-            .header(ACCEPT, "application/nostr+json")
-            .send()
-            .await
-            .map_err(request_failure)?;
+            .header(ACCEPT, "application/nostr+json");
+        let mut response = pin.fenced(request.send()).await.map_err(fenced_failure)?;
         if !response.status().is_success() {
             return Err(Nip11Failure::Missing);
         }
@@ -165,7 +163,7 @@ impl Nip11Fetch {
             return Err(Nip11Failure::Malformed);
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(request_failure)? {
+        while let Some(chunk) = pin.fenced(response.chunk()).await.map_err(fenced_failure)? {
             if body.len() + chunk.len() > MAX_DOCUMENT_BYTES {
                 return Err(Nip11Failure::Malformed);
             }
@@ -174,6 +172,11 @@ impl Nip11Fetch {
         let json = std::str::from_utf8(&body).map_err(|_| Nip11Failure::Malformed)?;
         Nip11Document::from_json(json).map_err(|_| Nip11Failure::Malformed)
     }
+}
+
+/// A fenced step's failure: a route change reads as no connection.
+fn fenced_failure(error: Option<reqwest::Error>) -> Nip11Failure {
+    error.map_or(Nip11Failure::Unreachable, request_failure)
 }
 
 fn request_failure(error: reqwest::Error) -> Nip11Failure {

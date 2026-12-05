@@ -25,6 +25,14 @@ fn localhost_url(raw: &str) -> String {
 }
 
 #[test]
+fn profile_image_fetch_url_rejects_plaintext_onion_hosts() {
+    for raw in ["http://abc.onion/a.png", "http://abc.onion:80/a.png"] {
+        let url = url::Url::parse(raw).unwrap();
+        assert!(validate_profile_image_fetch_url(&url).is_err(), "{raw}");
+    }
+}
+
+#[test]
 fn profile_image_fetch_url_rejects_rooted_localhost_forms() {
     for url in [
         "https://localhost./avatar.png",

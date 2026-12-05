@@ -18,30 +18,32 @@ use crate::export_config::{endpoint_host_is_loopback, parse_relay_telemetry_endp
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Applies the process network proxy policy to an HTTP client builder.
-pub type HttpClientBuilder =
-    fn(reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder, &'static str>;
+/// Applies the process network policy to a request bound for one URL.
+/// `Ok(Some(proxy))` means the request goes through that proxy, which resolves
+/// the name; `Ok(None)` means direct, after local pinning.
+pub type HttpRoute = fn(&Url) -> Result<Option<reqwest::Proxy>, &'static str>;
 
-/// The process SOCKS5 policy every collector client is built through. `marmot-app` hands in
-/// its one builder when it builds a `MarmotApp`. Until then no collector client is built, so
-/// nothing dials.
-static HTTP_BUILDER: OnceLock<HttpClientBuilder> = OnceLock::new();
+/// The process network policy every collector client is built through.
+/// `marmot-app` hands in its route when it builds a `MarmotApp`. Until then no
+/// collector client is built, so nothing dials.
+static HTTP_ROUTE: OnceLock<HttpRoute> = OnceLock::new();
 
-/// Hands in the process proxy policy. Only the first call takes effect.
-pub fn hand_in_http_builder(builder: HttpClientBuilder) {
-    let _ = HTTP_BUILDER.set(builder);
+/// Hands in the process network policy. Only the first call takes effect.
+pub fn hand_in_http_route(route: HttpRoute) {
+    let _ = HTTP_ROUTE.set(route);
 }
 
-fn http_builder() -> Option<HttpClientBuilder> {
-    HTTP_BUILDER.get().copied()
+fn http_route(url: &Url) -> Result<Option<reqwest::Proxy>, CollectorRequestError> {
+    let route = HTTP_ROUTE.get().ok_or(CollectorRequestError)?;
+    route(url).map_err(|_| CollectorRequestError)
 }
 
-/// For this set's own tests that dial a loopback collector without a `MarmotApp`: a builder that
-/// only drops environment proxies, as the process policy does with no SOCKS5 proxy configured.
-/// The tests of the policy itself live in `marmot-app` and hand in its builder.
+/// For this set's own tests that dial a loopback collector without a `MarmotApp`: a route that
+/// is always direct, as the process policy is with no proxy configured.
+/// The tests of the policy itself live in `marmot-app` and hand in its route.
 #[cfg(test)]
 pub(crate) fn hand_in_direct_http_builder() {
-    hand_in_http_builder(|builder| Ok(builder.no_proxy()));
+    hand_in_http_route(|_| Ok(None));
 }
 
 /// Context-free failure from collector resolution or client construction.
@@ -63,14 +65,46 @@ impl std::error::Error for CollectorRequestError {}
 // Deliberately no Debug: the configured URL and DNS answers are private.
 pub struct PinnedCollector {
     pub(crate) url: Url,
-    addrs: Vec<SocketAddr>,
+    /// Locally vetted addresses, or `None` when the request goes through a
+    /// proxy that resolves the name itself.
+    addrs: Option<Vec<SocketAddr>>,
+    proxy: Option<reqwest::Proxy>,
+    /// The [`route_token`](transport_nostr_adapter::network_policy::route_token)
+    /// this pin's route was chosen under.
+    route: (u64, u64),
 }
 
 impl PinnedCollector {
     /// The URL this pin was made for; a client from [`Self::build_client`]
-    /// dials its host only at the pinned addresses.
+    /// dials its host only at the pinned addresses, or through the proxy.
     pub fn url(&self) -> &Url {
         &self.url
+    }
+
+    /// Run one step of a request this pin's client made (the send, or a
+    /// body read) only while its route holds: a policy change before or
+    /// during connection setup, TLS, the upload or the download cancels it
+    /// (`Err(None)`), so nothing leaves on the route the user left.
+    /// `Err(Some(_))` is reqwest's own failure.
+    pub async fn fenced<T>(
+        &self,
+        step: impl Future<Output = reqwest::Result<T>>,
+    ) -> Result<T, Option<reqwest::Error>> {
+        tokio::select! {
+            biased;
+            () = transport_nostr_adapter::network_policy::route_moved(self.route) => Err(None),
+            result = step => result.map_err(Some),
+        }
+    }
+
+    /// [`Self::fenced`] for callers that only need success or failure.
+    pub async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, CollectorRequestError> {
+        self.fenced(request.send())
+            .await
+            .map_err(|_| CollectorRequestError)
     }
 
     pub(crate) fn build_client(&self) -> Result<reqwest::Client, CollectorRequestError> {
@@ -78,7 +112,7 @@ impl PinnedCollector {
     }
 
     /// [`Self::build_client`] with its own connect and whole-request limits.
-    // `build_client_from` applies the process proxy policy.
+    // `build_client_from` applies the process network policy.
     #[allow(clippy::disallowed_methods)]
     pub fn build_client_with_timeouts(
         &self,
@@ -94,22 +128,33 @@ impl PinnedCollector {
         connect: Duration,
         request: Duration,
     ) -> Result<reqwest::Client, CollectorRequestError> {
-        let http_builder = http_builder().ok_or(CollectorRequestError)?;
-        http_builder(
-            builder.use_preconfigured_tls(transport_nostr_adapter::tls::http1_client_config()),
-        )
-        .map_err(|_| CollectorRequestError)?
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect)
-        .timeout(request)
-        .resolve_to_addrs(
-            self.url.host_str().ok_or(CollectorRequestError)?,
-            &self.addrs,
-        )
-        // Keep the original URL for TLS trust/SNI and the HTTP Host header.
-        // Literal IP URLs dial that already-validated IP without DNS.
-        .build()
-        .map_err(|_| CollectorRequestError)
+        // Until a policy is handed in, nothing dials. A direct pin must
+        // still be direct now; a proxied pin has no addresses to go direct
+        // with.
+        let route = http_route(&self.url)?;
+        if self.proxy.is_none() && route.is_some() {
+            return Err(CollectorRequestError);
+        }
+        // Environment proxies never replace or bypass the policy.
+        let mut builder = builder
+            .no_proxy()
+            .use_preconfigured_tls(transport_nostr_adapter::tls::http1_client_config())
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(connect)
+            .timeout(request);
+        // The proxy is the one the policy routes through now, not the one
+        // seen at pin time: a change between the two must not reuse it.
+        match (route, &self.addrs) {
+            (Some(proxy), _) => builder = builder.proxy(proxy),
+            // Keep the original URL for TLS trust/SNI and the HTTP Host header.
+            // Literal IP URLs dial that already-validated IP without DNS.
+            (None, Some(addrs)) => {
+                builder = builder
+                    .resolve_to_addrs(self.url.host_str().ok_or(CollectorRequestError)?, addrs);
+            }
+            (None, None) => return Err(CollectorRequestError),
+        }
+        builder.build().map_err(|_| CollectorRequestError)
     }
 }
 
@@ -145,10 +190,13 @@ where
     pin_with(url, loopback_test, CONNECT_TIMEOUT, resolver).await
 }
 
-/// Resolves `url`'s host once within `resolve_timeout`, validates every
-/// address and pins them all. `loopback` admits loopback addresses and then
-/// requires every address to be one; callers set it only for a literal
-/// loopback host the configuration opted into, never from a resolved address.
+/// Pins `url` for one request. Under a proxy that routes it, the proxy
+/// resolves the name and nothing is resolved here; a literal IP is still
+/// vetted. Otherwise resolves `url`'s host once within `resolve_timeout`,
+/// validates every address and pins them all. `loopback` admits loopback
+/// addresses and then requires every address to be one; callers set it only
+/// for a literal loopback host the configuration opted into, never from a
+/// resolved address.
 pub async fn pin_with<F, Fut>(
     url: Url,
     loopback: bool,
@@ -160,13 +208,35 @@ where
     Fut: Future<Output = std::io::Result<Vec<IpAddr>>>,
 {
     let port = url.port_or_known_default().ok_or(CollectorRequestError)?;
+    let token = transport_nostr_adapter::network_policy::route_token();
+    // No policy handed in yet: refuse before any lookup, since a local
+    // resolution could leak the collector's name under a proxy policy.
+    // Proxied: the proxy resolves the name.
+    let route = HTTP_ROUTE.get().ok_or(CollectorRequestError)?;
+    if !loopback && let Some(proxy) = route(&url).map_err(|_| CollectorRequestError)? {
+        return Ok(PinnedCollector {
+            url,
+            addrs: None,
+            proxy: Some(proxy),
+            route: token,
+        });
+    }
     let ips = match url.host().ok_or(CollectorRequestError)? {
-        Host::Domain(host) => {
-            tokio::time::timeout(resolve_timeout, resolver(host.to_owned(), port))
-                .await
-                .map_err(|_| CollectorRequestError)?
-                .map_err(|_| CollectorRequestError)?
-        }
+        // A lookup under the direct route is abandoned when the route moves
+        // (Tor turned on during it): its answer is never used, and the next
+        // attempt takes the new route. A system lookup already handed to
+        // `getaddrinfo` cannot be cancelled and may still finish; only that
+        // one query, begun under the direct route, can leave.
+        Host::Domain(host) => tokio::select! {
+            biased;
+            () = transport_nostr_adapter::network_policy::route_moved(token) => {
+                return Err(CollectorRequestError);
+            }
+            ips = tokio::time::timeout(resolve_timeout, resolver(host.to_owned(), port)) => {
+                ips.map_err(|_| CollectorRequestError)?
+                    .map_err(|_| CollectorRequestError)?
+            }
+        },
         Host::Ipv4(ip) => vec![IpAddr::V4(ip)],
         Host::Ipv6(ip) => vec![IpAddr::V6(ip)],
     };
@@ -180,11 +250,14 @@ where
         reject_non_public_ip(*ip, loopback).map_err(|_| CollectorRequestError)?;
     }
     Ok(PinnedCollector {
+        route: token,
         url,
-        addrs: ips
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, port))
-            .collect(),
+        addrs: Some(
+            ips.into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect(),
+        ),
+        proxy: None,
     })
 }
 
@@ -194,7 +267,12 @@ where
 #[cfg(any(test, feature = "test-support"))]
 impl PinnedCollector {
     pub fn new_for_test(url: Url, addrs: Vec<SocketAddr>) -> Self {
-        Self { url, addrs }
+        Self {
+            url,
+            addrs: Some(addrs),
+            proxy: None,
+            route: transport_nostr_adapter::network_policy::route_token(),
+        }
     }
 
     pub fn build_client_for_test(&self) -> Result<reqwest::Client, CollectorRequestError> {

@@ -19,6 +19,7 @@ use super::host_safety::{
     is_loopback_host, parse_profile_image_fetch_url, parse_profile_image_redirect_url,
     reject_non_public_ip, validate_blossom_fetch_url,
 };
+use crate::network_proxy::{HttpRoute, IsolationScope};
 use crate::performance_timer::PerformanceTimer;
 use crate::{AppError, unix_now_seconds};
 use marmot_observability::AppPerformanceOperation;
@@ -118,11 +119,122 @@ impl MediaOrigin {
 
 /// One origin's vetted address set and how long it holds. The connection
 /// pool is the transport's shared client, which reaches these addresses
-/// through its [`VettedMediaResolver`].
+/// through its [`VettedMediaResolver`]. The entry belongs to the policy
+/// generation of its client; under another one it is resolved again.
 struct CachedMediaClient {
-    client: reqwest::Client,
+    client: MediaClient,
     pin: Option<(String, Vec<SocketAddr>)>,
     expires_at: Instant,
+}
+
+/// A media client and the network policy generation its route was chosen
+/// under. Every request goes through [`MediaClient::current`], so a client
+/// handed out under one policy (and held across a signer prompt or a DNS
+/// lookup, or holding a pooled keep-alive socket) never sends under another:
+/// a request started under a policy finishes under it, and none starts after
+/// a change.
+#[derive(Clone, Debug)]
+pub(crate) struct MediaClient {
+    client: reqwest::Client,
+    generation: u64,
+    /// `Some` for a Preferred fallback: good only for this recovery epoch.
+    fallback: Option<u64>,
+    #[cfg(test)]
+    proxied: bool,
+}
+
+impl MediaClient {
+    /// The client to send one request with, or an error once the policy has
+    /// changed since this client's route was chosen. Build and send the
+    /// request right after, with no await in between; when something may
+    /// await before the send is first polled, use [`MediaClient::send`].
+    pub(crate) fn current(&self) -> Result<&reqwest::Client, AppError> {
+        if self.holds() {
+            Ok(&self.client)
+        } else {
+            Err(AppError::BlobStore(
+                "network settings changed during the transfer".into(),
+            ))
+        }
+    }
+
+    /// Whether this client's route still holds: same policy generation and,
+    /// for a Preferred fallback, the proxy still in the same cooldown.
+    fn holds(&self) -> bool {
+        use transport_nostr_adapter::network_policy as policy;
+        policy::generation() == self.generation
+            && self
+                .fallback
+                .is_none_or(|epoch| policy::recovery_epoch() == epoch)
+    }
+
+    /// Resolves once this client's route no longer holds.
+    async fn route_left(&self) {
+        use transport_nostr_adapter::network_policy as policy;
+        let mut generation = policy::subscribe();
+        let mut recovered = policy::subscribe_recovery();
+        loop {
+            if !self.holds() {
+                return;
+            }
+            tokio::select! {
+                changed = generation.changed() => if changed.is_err() { return },
+                changed = recovered.changed(), if self.fallback.is_some() => {
+                    if changed.is_err() { return }
+                }
+            }
+        }
+    }
+
+    /// Send `request` (built from [`MediaClient::current`]) after checking
+    /// the policy once more at its first poll: a caller that awaits between
+    /// building and polling it (a permission check, a storage read) cannot
+    /// start it under a policy that has changed. The request and its
+    /// response body stay fenced after that: once the route leaves (a
+    /// policy change, or recovery from the Preferred fallback this client
+    /// took), connecting, sending and every later body read fail and the
+    /// connection is dropped. `Ok(Err(_))` is reqwest's own failure.
+    pub(crate) async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<Result<reqwest::Response, reqwest::Error>, AppError> {
+        self.current()?;
+        let response = tokio::select! {
+            biased;
+            () = self.route_left() => return Err(route_changed_error()),
+            response = request.send() => response,
+        };
+        Ok(response)
+    }
+
+    /// The next body chunk of a response this client sent, or an error
+    /// once its route has left, which drops the read with its connection.
+    pub(crate) async fn chunk(
+        &self,
+        response: &mut reqwest::Response,
+    ) -> Result<Option<bytes::Bytes>, AppError> {
+        tokio::select! {
+            biased;
+            () = self.route_left() => Err(route_changed_error()),
+            chunk = response.chunk() => chunk.map_err(reqwest_blob_error),
+        }
+    }
+
+    /// A client under the current policy, for tests that bring their own.
+    #[cfg(test)]
+    pub(crate) fn for_test(client: reqwest::Client) -> Self {
+        Self {
+            client,
+            generation: transport_nostr_adapter::network_policy::generation(),
+            fallback: None,
+            proxied: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_proxied(&self) -> bool {
+        self.proxied
+    }
 }
 
 /// The address sets a transport vetted, by lowercase domain, which its
@@ -225,26 +337,42 @@ fn dedup_addrs_preserving_order(addrs: impl IntoIterator<Item = SocketAddr>) -> 
 
 /// The shared media clients of one transport (or of the account-less
 /// profile-image fetch): one client per timeout profile and loopback policy,
-/// built once, each dialing only through a [`VettedMediaResolver`] over the
-/// same vetted address sets (mdk#3805). Rebuilding a client per request or
-/// redirect re-parsed the TLS roots and dropped every pooled connection.
+/// built once per network policy generation, each dialing only through a
+/// [`VettedMediaResolver`] over the same vetted address sets (mdk#3805).
+/// Rebuilding a client per request or redirect re-parsed the TLS roots and
+/// dropped every pooled connection.
 struct SharedMediaClients {
     pins: VettedPins,
-    clients: StdMutex<HashMap<(Option<Duration>, bool), reqwest::Client>>,
+    clients: StdMutex<MediaClientSet>,
     resolver: DnsResolver,
     pooling: MediaPooling,
+    /// The circuit these clients' proxied requests share.
+    scope: IsolationScope,
     /// The clients built, and so connection pools, for tests.
     #[cfg(test)]
     built: std::sync::atomic::AtomicUsize,
 }
 
+/// Every cached client of one policy generation. A newer generation empties
+/// it, so a client (and its pooled sockets) never outlives its policy here.
+#[derive(Default)]
+struct MediaClientSet {
+    generation: u64,
+    /// Keyed by read timeout, loopback admission and, for a Preferred
+    /// fallback, its recovery epoch: a pool opened under one cooldown is never
+    /// handed out under a later one.
+    direct: HashMap<(Option<Duration>, bool, Option<u64>), reqwest::Client>,
+    proxied: HashMap<Option<Duration>, reqwest::Client>,
+}
+
 impl SharedMediaClients {
-    fn new(resolver: DnsResolver, pooling: MediaPooling) -> Self {
+    fn new(resolver: DnsResolver, pooling: MediaPooling, scope: IsolationScope) -> Self {
         Self {
             pins: VettedPins::default(),
-            clients: StdMutex::new(HashMap::new()),
+            clients: StdMutex::new(MediaClientSet::default()),
             resolver,
             pooling,
+            scope,
             #[cfg(test)]
             built: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -275,33 +403,109 @@ impl SharedMediaClients {
         pins.insert(domain.clone(), addrs);
     }
 
-    /// The shared client for `read_timeout` and `allow_loopback`, and
-    /// whether this call built it.
-    fn client(
-        &self,
-        read_timeout: Option<Duration>,
-        allow_loopback: bool,
-    ) -> Result<(reqwest::Client, bool), AppError> {
-        let mut clients = self
+    /// The route for `url` and the policy generation it was chosen under,
+    /// read together.
+    fn route(&self, url: &Url, allow_loopback: bool) -> Result<(HttpRoute, u64), AppError> {
+        let (policy, generation) = transport_nostr_adapter::network_policy::snapshot()
+            .map_err(|reason| AppError::UnsafeMediaFetch(reason.into()))?;
+        let route =
+            crate::network_proxy::http_route_with(&policy, url, &self.scope, allow_loopback)
+                .map_err(|reason| AppError::UnsafeMediaFetch(reason.into()))?;
+        Ok((route, generation))
+    }
+
+    /// The cached clients for `generation`, emptied if it is newer than
+    /// theirs; `None` when a newer policy already owns the cache, so the
+    /// caller chooses its route again.
+    fn set_for(&self, generation: u64) -> Option<std::sync::MutexGuard<'_, MediaClientSet>> {
+        let mut set = self
             .clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(client) = clients.get(&(read_timeout, allow_loopback)) {
-            return Ok((client.clone(), false));
+        if set.generation < generation {
+            *set = MediaClientSet {
+                generation,
+                ..MediaClientSet::default()
+            };
         }
-        let client = build_shared_media_http_client(
-            VettedMediaResolver {
-                pins: self.pins.clone(),
-                allow_loopback,
-                resolver: self.resolver.clone(),
+        (set.generation == generation).then_some(set)
+    }
+
+    /// The client that sends through `proxy` under `generation`: the proxy
+    /// resolves the name, so nothing is resolved or pinned here.
+    fn proxied(
+        &self,
+        generation: u64,
+        proxy: reqwest::Proxy,
+        read_timeout: Option<Duration>,
+    ) -> Result<Option<MediaClient>, AppError> {
+        let Some(mut set) = self.set_for(generation) else {
+            return Ok(None);
+        };
+        let client = match set.proxied.get(&read_timeout) {
+            Some(client) => client.clone(),
+            None => {
+                let client = build_proxied_media_http_client(proxy, read_timeout, self.pooling)?;
+                set.proxied.insert(read_timeout, client.clone());
+                #[cfg(test)]
+                self.built.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                client
+            }
+        };
+        Ok(Some(MediaClient {
+            client,
+            generation,
+            fallback: None,
+            #[cfg(test)]
+            proxied: true,
+        }))
+    }
+
+    /// The direct shared client for `read_timeout` and `allow_loopback`
+    /// under `generation`, and whether this call built it.
+    fn direct(
+        &self,
+        generation: u64,
+        fallback: Option<u64>,
+        read_timeout: Option<Duration>,
+        allow_loopback: bool,
+    ) -> Result<Option<(MediaClient, bool)>, AppError> {
+        let Some(mut set) = self.set_for(generation) else {
+            return Ok(None);
+        };
+        let (client, built) = match set.direct.get(&(read_timeout, allow_loopback, fallback)) {
+            Some(client) => (client.clone(), false),
+            None => {
+                let client = build_shared_media_http_client(
+                    VettedMediaResolver {
+                        pins: self.pins.clone(),
+                        allow_loopback,
+                        resolver: self.resolver.clone(),
+                    },
+                    read_timeout,
+                    self.pooling,
+                )?;
+                // Drop pools from earlier fallback epochs: their sockets
+                // predate a recovery.
+                set.direct
+                    .retain(|(_, _, epoch), _| epoch.is_none_or(|epoch| Some(epoch) == fallback));
+                set.direct
+                    .insert((read_timeout, allow_loopback, fallback), client.clone());
+                #[cfg(test)]
+                self.built.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (client, true)
+            }
+        };
+        Ok(Some((
+            MediaClient {
+                client,
+                generation,
+                fallback,
+                #[cfg(test)]
+                proxied: false,
             },
-            read_timeout,
-            self.pooling,
-        )?;
-        clients.insert((read_timeout, allow_loopback), client.clone());
-        #[cfg(test)]
-        self.built.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok((client, true))
+            built,
+        )))
     }
 }
 
@@ -335,6 +539,33 @@ pub(crate) struct BlossomHttpTransport {
     kind: MediaHttpKind,
     download_limit: u64,
     pub(super) resume: Option<Arc<super::attachment_resume::AttachmentResume>>,
+}
+
+/// Media clients handed out the way `client_for_url` hands them out, for
+/// the network policy tests: loopback HTTP allowed, names resolved by
+/// `resolver`.
+#[cfg(test)]
+pub(crate) struct MediaTransportForTest(BlossomHttpTransport);
+
+#[cfg(test)]
+impl MediaTransportForTest {
+    pub(crate) fn new(
+        resolver: impl Fn(String, u16) -> BoxFuture<'static, Result<Vec<SocketAddr>, AppError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self(BlossomHttpTransport::for_test_with_resolver(
+            true,
+            BLOSSOM_ADDRESS_LEASE,
+            BLOSSOM_CANDIDATE_STARTUP_TIMEOUT,
+            Arc::new(resolver),
+        ))
+    }
+
+    pub(crate) async fn client(&self, url: &str) -> Result<MediaClient, AppError> {
+        self.0.client_for_url(&Url::parse(url).unwrap()).await
+    }
 }
 
 impl BlossomHttpTransport {
@@ -384,7 +615,13 @@ impl BlossomHttpTransport {
         Self {
             inner: Arc::new(BlossomHttpTransportInner {
                 origins: StdMutex::new(HashMap::new()),
-                clients: SharedMediaClients::new(resolver.clone(), MediaPooling::Transport),
+                clients: SharedMediaClients::new(
+                    resolver.clone(),
+                    MediaPooling::Transport,
+                    // One circuit per transport, so one account's media never
+                    // shares an exit with another's.
+                    IsolationScope::ephemeral(),
+                ),
                 resolver,
             }),
             allow_loopback_http,
@@ -472,76 +709,128 @@ impl BlossomHttpTransport {
         )
     }
 
-    /// Return a client pinned to a currently vetted address set for the URL's
-    /// exact origin, refreshing it when the bounded lease expires.
-    pub(super) async fn client_for_url(&self, url: &Url) -> Result<reqwest::Client, AppError> {
+    /// Return a client for the URL's origin under the current network policy:
+    /// through the proxy (which resolves the name) when the policy routes it
+    /// there, otherwise pinned to a currently vetted address set, refreshing
+    /// it when the bounded lease expires. A policy change while this waits
+    /// (on another setup of the origin, or on DNS) chooses the route again.
+    pub(super) async fn client_for_url(&self, url: &Url) -> Result<MediaClient, AppError> {
         validate_blossom_fetch_url(url, self.allow_loopback_http)
             .map_err(|err| AppError::UnsafeMediaFetch(format!("unsafe Blossom URL: {err}")))?;
-        let origin = MediaOrigin::from_url(url, self.kind)?;
-        let generation = {
-            let now = Instant::now();
-            let mut origins = self
-                .inner
-                .origins
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !origins.contains_key(&origin)
-                && origins.len() >= BLOSSOM_ORIGIN_CACHE_LIMIT
-                && let Some(oldest) = origins
-                    .iter()
-                    .min_by_key(|(_, slot)| slot.last_used)
-                    .map(|(origin, _)| origin.clone())
-            {
-                origins.remove(&oldest);
-            }
-            let slot = origins.entry(origin).or_insert_with(|| MediaOriginSlot {
-                generation: Arc::new(tokio::sync::Mutex::new(None)),
-                last_used: now,
-            });
-            slot.last_used = now;
-            slot.generation.clone()
-        };
-
-        let mut generation = generation.lock().await;
-        let now = Instant::now();
-        if let Some(cached) = generation.as_ref()
-            && cached.expires_at > now
-        {
-            // The pin table is bounded apart from the origins: put back a
-            // pin evicted since, so the client dials this vetted set.
-            self.inner.clients.pin(cached.pin.as_ref());
-            return Ok(cached.client.clone());
-        }
-
         let allow_loopback = url.scheme() == "http"
             && self.allow_loopback_http
             && url.host().map(is_loopback_host).unwrap_or(false);
-        let mut pin = resolve_media_host_with(url, allow_loopback, &self.inner.resolver).await?;
-        if let Some((_, addresses)) = &mut pin {
-            *addresses = dedup_addrs_preserving_order(std::mem::take(addresses));
-        }
-        let expires_at = Instant::now() + self.address_lease;
-        if let Some(cached) = generation.as_mut()
-            && cached.pin == pin
-        {
-            cached.expires_at = expires_at;
-            self.inner.clients.pin(cached.pin.as_ref());
-            return Ok(cached.client.clone());
-        }
         let read_timeout = match self.kind {
             MediaHttpKind::Download => Some(self.read_timeout),
             MediaHttpKind::Upload => None,
         };
-        // Vetted before the client is handed out, so the pooled client dials
-        // only this set for the domain from here on.
-        self.inner.clients.pin(pin.as_ref());
-        let (client, _built) = self.inner.clients.client(read_timeout, allow_loopback)?;
-        *generation = Some(CachedMediaClient {
-            client: client.clone(),
-            pin,
-            expires_at,
-        });
-        Ok(client)
+        let clients = &self.inner.clients;
+        loop {
+            let token = transport_nostr_adapter::network_policy::route_token();
+            let (route, generation) = clients.route(url, allow_loopback)?;
+            let fallback = match route {
+                HttpRoute::Proxied(proxy) => {
+                    // Direct origin entries hold clients (and their idle
+                    // pooled sockets) from a route the policy has left.
+                    self.inner
+                        .origins
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clear();
+                    match clients.proxied(generation, *proxy, read_timeout)? {
+                        Some(client) => return Ok(client),
+                        None => continue,
+                    }
+                }
+                HttpRoute::Direct(fallback) => fallback,
+            };
+            let origin = MediaOrigin::from_url(url, self.kind)?;
+            let slot = {
+                let now = Instant::now();
+                let mut origins = self
+                    .inner
+                    .origins
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !origins.contains_key(&origin)
+                    && origins.len() >= BLOSSOM_ORIGIN_CACHE_LIMIT
+                    && let Some(oldest) = origins
+                        .iter()
+                        .min_by_key(|(_, slot)| slot.last_used)
+                        .map(|(origin, _)| origin.clone())
+                {
+                    origins.remove(&oldest);
+                }
+                let slot = origins.entry(origin).or_insert_with(|| MediaOriginSlot {
+                    generation: Arc::new(tokio::sync::Mutex::new(None)),
+                    last_used: now,
+                });
+                slot.last_used = now;
+                slot.generation.clone()
+            };
+
+            let mut cached = slot.lock().await;
+            // Another policy may have taken over while this waited its turn.
+            if transport_nostr_adapter::network_policy::generation() != generation {
+                continue;
+            }
+            // An entry from another policy generation, or from a fallback
+            // the proxy has since recovered from, is never reused.
+            if cached.as_ref().is_some_and(|entry| {
+                entry.client.generation != generation || entry.client.fallback != fallback
+            }) {
+                *cached = None;
+            }
+            let now = Instant::now();
+            if let Some(entry) = cached.as_ref()
+                && entry.expires_at > now
+            {
+                // The pin table is bounded apart from the origins: put back a
+                // pin evicted since, so the client dials this vetted set.
+                clients.pin(entry.pin.as_ref());
+                return Ok(entry.client.clone());
+            }
+
+            // A direct route chosen before the lookup no longer holds once
+            // the policy changes or Preferred recovers during it: choose the
+            // route again instead of failing or waiting on the old one. The
+            // abandoned lookup's answer is never used; a `getaddrinfo` it
+            // already started cannot be cancelled and may still finish.
+            let Some(pin) = before_route_moves(
+                token,
+                resolve_media_host_with(url, allow_loopback, &self.inner.resolver),
+            )
+            .await
+            else {
+                continue;
+            };
+            let mut pin = pin?;
+            if let Some((_, addresses)) = &mut pin {
+                *addresses = dedup_addrs_preserving_order(std::mem::take(addresses));
+            }
+            let expires_at = Instant::now() + self.address_lease;
+            if let Some(entry) = cached.as_mut()
+                && entry.pin == pin
+            {
+                entry.expires_at = expires_at;
+                clients.pin(entry.pin.as_ref());
+                return Ok(entry.client.clone());
+            }
+            // Vetted before the client is handed out, so the pooled client
+            // dials only this set for the domain from here on.
+            clients.pin(pin.as_ref());
+            let Some((client, _built)) =
+                clients.direct(generation, fallback, read_timeout, allow_loopback)?
+            else {
+                continue;
+            };
+            *cached = Some(CachedMediaClient {
+                client: client.clone(),
+                pin,
+                expires_at,
+            });
+            return Ok(client);
+        }
     }
 
     #[cfg(test)]
@@ -727,7 +1016,8 @@ async fn upload_blossom_body(
     let authorization =
         blossom_authorization_header(signer, &server_host, blob_hash_hex, "upload", "Upload Blob")
             .await?;
-    let response = client
+    let request = client
+        .current()?
         .put(upload_url.clone())
         .timeout(if require_descriptor_digest_and_size {
             file_upload_timeout(body_len)
@@ -738,15 +1028,15 @@ async fn upload_blossom_body(
         .header(reqwest::header::CONTENT_TYPE, content_type)
         .header(reqwest::header::CONTENT_LENGTH, body_len)
         .header("X-SHA-256", blob_hash_hex)
-        .body(body)
-        .send()
-        .await
-        .map_err(reqwest_upload_error)?;
+        .body(body);
+    let response = client.send(request).await?.map_err(reqwest_upload_error)?;
     if !response.status().is_success() {
-        return Err(blossom_upload_status_error(response).await);
+        return Err(blossom_upload_status_error(&client, response).await);
     }
     let descriptor_body =
-        match read_limited_blossom_upload_body(response, MAX_BLOSSOM_DESCRIPTOR_BYTES).await {
+        match read_limited_blossom_upload_body(&client, response, MAX_BLOSSOM_DESCRIPTOR_BYTES)
+            .await
+        {
             Ok(body) => body,
             Err(AppError::MediaUploadTimedOut) => return Err(AppError::MediaUploadTimedOut),
             Err(_) => {
@@ -815,13 +1105,12 @@ pub(crate) async fn delete_blossom_blob(
     let authorization =
         blossom_authorization_header(signer, &server_host, blob_hash_hex, "delete", "Delete Blob")
             .await?;
-    let response = client
+    let request = client
+        .current()?
         .delete(url)
         .timeout(BLOSSOM_DELETE_TIMEOUT)
-        .header(reqwest::header::AUTHORIZATION, authorization)
-        .send()
-        .await
-        .map_err(reqwest_blob_error)?;
+        .header(reqwest::header::AUTHORIZATION, authorization);
+    let response = client.send(request).await?.map_err(reqwest_blob_error)?;
     let status = response.status();
     if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
         return Ok(());
@@ -832,14 +1121,21 @@ pub(crate) async fn delete_blossom_blob(
     )))
 }
 
-async fn blossom_upload_status_error(response: reqwest::Response) -> AppError {
+fn route_changed_error() -> AppError {
+    AppError::BlobStore("network settings changed during the transfer".into())
+}
+
+async fn blossom_upload_status_error(
+    client: &MediaClient,
+    response: reqwest::Response,
+) -> AppError {
     let status = response.status().as_u16();
     let header_reason = response
         .headers()
         .get("X-Reason")
         .and_then(|value| value.to_str().ok())
         .and_then(privacy_safe_server_reason);
-    let body = read_limited_blossom_upload_body(response, MAX_BLOSSOM_ERROR_BODY_BYTES)
+    let body = read_limited_blossom_upload_body(client, response, MAX_BLOSSOM_ERROR_BODY_BYTES)
         .await
         .ok();
     let body_reason = body
@@ -1053,6 +1349,9 @@ pub(crate) async fn fetch_blossom_file_with_transport(
             observation.clear(Some(&current)).await?;
             continue;
         }
+        // A URL the route refuses (an onion host with no proxy) does no
+        // network work, so it must not spend an attempt.
+        route_admits(&current)?;
         observation.before_network().await?;
         let startup_deadline =
             deadline.min(tokio::time::Instant::now() + transport.candidate_startup_timeout);
@@ -1062,6 +1361,7 @@ pub(crate) async fn fetch_blossom_file_with_transport(
             () = control.cancelled() => return Err(AttachmentDownloadFailure::Stop(AppError::InvalidEncryptedMedia("media transfer cancelled".into()))),
         };
         let mut request = client
+            .current()?
             .get(current.clone())
             .timeout(transport.transfer_timeout)
             .header(reqwest::header::ACCEPT_ENCODING, "identity");
@@ -1070,10 +1370,12 @@ pub(crate) async fn fetch_blossom_file_with_transport(
                 .header(reqwest::header::RANGE, format!("bytes={prefix_length}-"))
                 .header(reqwest::header::IF_RANGE, &part.identity.etag);
         }
+        // The admission and checkpoint reads above await; check the policy
+        // again at the first poll of the send, so a change during them stops
+        // the request before it starts.
         let response = tokio::select! {
-            result = tokio::time::timeout_at(startup_deadline,
-                request.send()) => {
-                result.map_err(|_| AppError::BlobStore("file download timed out".into()))?
+            result = tokio::time::timeout_at(startup_deadline, client.send(request)) => {
+                result.map_err(|_| AppError::BlobStore("file download timed out".into()))??
                     .map_err(reqwest_blob_error)?
             }
             () = control.cancelled() => return Err(AttachmentDownloadFailure::Stop(AppError::InvalidEncryptedMedia("media transfer cancelled".into()))),
@@ -1238,9 +1540,9 @@ pub(crate) async fn fetch_blossom_file_with_transport(
                 read_deadline.min(first_body_deadline)
             };
             let chunk = tokio::select! {
-                result = tokio::time::timeout_at(read_deadline, response.chunk()) => {
+                result = tokio::time::timeout_at(read_deadline, client.chunk(&mut response)) => {
                     match result {
-                        Ok(result) => result.map_err(|error| AttachmentDownloadFailure::from(reqwest_blob_error(error))),
+                        Ok(result) => result.map_err(AttachmentDownloadFailure::from),
                         Err(_) => Err(AppError::BlobStore("file download stalled".into()).into()),
                     }
                 }
@@ -1608,7 +1910,7 @@ pub(super) async fn fetch_http_with_bounded_redirects<C, CFut, R>(
 ) -> Result<Vec<u8>, AppError>
 where
     C: FnMut(Url) -> CFut,
-    CFut: std::future::Future<Output = Result<reqwest::Client, AppError>>,
+    CFut: Future<Output = Result<MediaClient, AppError>>,
     R: FnMut(&Url, &str) -> Result<Url, AppError>,
 {
     fetch_http_classified(
@@ -1635,7 +1937,7 @@ pub(super) async fn fetch_http_classified<C, CFut, R>(
 ) -> Result<Vec<u8>, AttachmentDownloadFailure>
 where
     C: FnMut(Url) -> CFut,
-    CFut: std::future::Future<Output = Result<reqwest::Client, AppError>>,
+    CFut: Future<Output = Result<MediaClient, AppError>>,
     R: FnMut(&Url, &str) -> Result<Url, AppError>,
 {
     fetch_http_resumable(
@@ -1665,7 +1967,7 @@ async fn fetch_http_resumable<C, CFut, R>(
 ) -> Result<FetchedBlob, AttachmentDownloadFailure>
 where
     C: FnMut(Url) -> CFut,
-    CFut: std::future::Future<Output = Result<reqwest::Client, AppError>>,
+    CFut: Future<Output = Result<MediaClient, AppError>>,
     R: FnMut(&Url, &str) -> Result<Url, AppError>,
 {
     let mut redirects = 0_usize;
@@ -1720,6 +2022,8 @@ where
         // DNS/host setup is network work too: failed resolution must consume
         // the same durable budget as HTTP, redirects and locator fallback.
         if let Some(resume) = resume {
+            // A refused route does no network work: no attempt is spent.
+            route_admits(&current)?;
             resume.before_network().await?;
         }
         let host_setup_started = PerformanceTimer::start();
@@ -1783,7 +2087,7 @@ where
         if operation_remaining.is_zero() {
             return Err(AppError::BlobStore("request timed out".into()).into());
         }
-        let mut request = client.get(current.clone()).timeout(remaining);
+        let mut request = client.current()?.get(current.clone()).timeout(remaining);
         if resume.is_some() {
             request = request.header(reqwest::header::ACCEPT_ENCODING, "identity");
         }
@@ -1793,10 +2097,19 @@ where
                 .header(reqwest::header::IF_RANGE, &part.identity.etag);
         }
         let response_headers_started = PerformanceTimer::start();
+        // `with_permission` may await a storage read before it first polls
+        // the send; `MediaClient::send` checks the policy again at that
+        // first poll, so a change during that await stops the request.
+        let checked_send = async {
+            match client.send(request).await {
+                Ok(sent) => sent.map_err(Some),
+                Err(_) => Err(None),
+            }
+        };
         let send = async {
             match resume {
-                Some(resume) => resume.with_permission(request.send()).await,
-                None => request.send().await.map_err(NetworkPollError::Operation),
+                Some(resume) => resume.with_permission(checked_send).await,
+                None => checked_send.await.map_err(NetworkPollError::Operation),
             }
         };
         let response = match tokio::time::timeout(operation_remaining, send).await {
@@ -1810,7 +2123,19 @@ where
                 response
             }
             Ok(Err(NetworkPollError::Revoked(error))) => return Err(error),
-            Ok(Err(NetworkPollError::Operation(error))) => {
+            Ok(Err(NetworkPollError::Operation(None))) => {
+                record_download_phase(
+                    telemetry,
+                    AppPerformanceOperation::MediaDownloadResponseHeaders,
+                    response_headers_started,
+                    false,
+                );
+                return Err(AppError::BlobStore(
+                    "network settings changed during the transfer".into(),
+                )
+                .into());
+            }
+            Ok(Err(NetworkPollError::Operation(Some(error)))) => {
                 record_download_phase(
                     telemetry,
                     AppPerformanceOperation::MediaDownloadResponseHeaders,
@@ -1901,6 +2226,7 @@ where
                     return Err(AttachmentDownloadFailure::FileRequired);
                 }
                 let result = super::attachment_resume::read_body(
+                    &client,
                     response,
                     &current,
                     max_body_bytes,
@@ -1929,6 +2255,7 @@ where
                 .map(|startup_deadline| startup_deadline.min(deadline))
                 .unwrap_or(deadline);
             return read_limited_blossom_body_until(
+                Some(&client),
                 response,
                 max_body_bytes,
                 Some(first_byte_deadline),
@@ -2001,7 +2328,11 @@ fn validated_media_domain_pin(
 /// session, so nothing links one caller's fetch to another's (mdk#3805).
 static UNPOOLED_PROFILE_MEDIA_HTTP: std::sync::LazyLock<SharedMediaClients> =
     std::sync::LazyLock::new(|| {
-        SharedMediaClients::new(system_dns_resolver(), MediaPooling::Unpooled)
+        SharedMediaClients::new(
+            system_dns_resolver(),
+            MediaPooling::Unpooled,
+            IsolationScope::anonymous("profile-image"),
+        )
     });
 
 /// A client for one profile-image hop out of `clients`, `url`'s host vetted
@@ -2009,10 +2340,37 @@ static UNPOOLED_PROFILE_MEDIA_HTTP: std::sync::LazyLock<SharedMediaClients> =
 async fn media_http_client_for_profile(
     url: &Url,
     clients: &SharedMediaClients,
-) -> Result<reqwest::Client, AppError> {
-    let pin = resolve_media_host_for_profile(url, &clients.resolver).await?;
-    clients.pin(pin.as_ref());
-    Ok(clients.client(Some(MEDIA_HTTP_READ_TIMEOUT), false)?.0)
+) -> Result<MediaClient, AppError> {
+    loop {
+        let token = transport_nostr_adapter::network_policy::route_token();
+        let (route, generation) = clients.route(url, false)?;
+        let fallback = match route {
+            HttpRoute::Proxied(proxy) => {
+                match clients.proxied(generation, *proxy, Some(MEDIA_HTTP_READ_TIMEOUT))? {
+                    Some(client) => return Ok(client),
+                    None => continue,
+                }
+            }
+            HttpRoute::Direct(fallback) => fallback,
+        };
+        // A direct route chosen before the lookup no longer holds once the
+        // policy changes or Preferred recovers during it.
+        let Some(pin) = before_route_moves(
+            token,
+            resolve_media_host_for_profile(url, &clients.resolver),
+        )
+        .await
+        else {
+            continue;
+        };
+        let pin = pin?;
+        clients.pin(pin.as_ref());
+        if let Some((client, _)) =
+            clients.direct(generation, fallback, Some(MEDIA_HTTP_READ_TIMEOUT), false)?
+        {
+            return Ok(client);
+        }
+    }
 }
 
 async fn resolve_media_host_for_profile(
@@ -2104,18 +2462,29 @@ fn same_registrable_domain(left: &str, right: &str) -> bool {
 async fn media_http_client_for_url(
     url: &Url,
     allow_loopback_http: bool,
-) -> Result<reqwest::Client, AppError> {
+) -> Result<MediaClient, AppError> {
     static TEST_MEDIA_HTTP: std::sync::LazyLock<SharedMediaClients> =
         std::sync::LazyLock::new(|| {
-            SharedMediaClients::new(system_dns_resolver(), MediaPooling::Unpooled)
+            SharedMediaClients::new(
+                system_dns_resolver(),
+                MediaPooling::Unpooled,
+                IsolationScope::shared(),
+            )
         });
     let pin = resolve_pinned_media_host_for_url(url, allow_loopback_http).await?;
     let allow_loopback = url.scheme() == "http"
         && allow_loopback_http
         && url.host().map(is_loopback_host).unwrap_or(false);
     TEST_MEDIA_HTTP.pin(pin.as_ref());
+    let generation = transport_nostr_adapter::network_policy::generation();
     Ok(TEST_MEDIA_HTTP
-        .client(Some(MEDIA_HTTP_READ_TIMEOUT), allow_loopback)?
+        .direct(
+            generation,
+            None,
+            Some(MEDIA_HTTP_READ_TIMEOUT),
+            allow_loopback,
+        )?
+        .expect("tests do not change the policy here")
         .0)
 }
 
@@ -2139,8 +2508,30 @@ fn build_shared_media_http_client(
     read_timeout: Option<Duration>,
     pooling: MediaPooling,
 ) -> Result<reqwest::Client, AppError> {
-    let mut builder = media_http_builder(reqwest::Client::builder(), read_timeout)?
+    let builder = media_http_builder(reqwest::Client::builder(), read_timeout)?
         .dns_resolver(Arc::new(resolver));
+    finish_media_http_client(builder, pooling)
+}
+
+/// A media client that sends every request through `proxy`. It has no DNS
+/// resolver of its own: `socks5h` hands the hostname to the proxy, and a
+/// resolver here could only ever leak a lookup.
+#[allow(clippy::disallowed_methods)]
+fn build_proxied_media_http_client(
+    proxy: reqwest::Proxy,
+    read_timeout: Option<Duration>,
+    pooling: MediaPooling,
+) -> Result<reqwest::Client, AppError> {
+    let builder = media_http_builder(reqwest::Client::builder(), read_timeout)?
+        .proxy(proxy)
+        .dns_resolver(Arc::new(ForbiddenMediaDns));
+    finish_media_http_client(builder, pooling)
+}
+
+fn finish_media_http_client(
+    mut builder: reqwest::ClientBuilder,
+    pooling: MediaPooling,
+) -> Result<reqwest::Client, AppError> {
     if pooling == MediaPooling::Unpooled {
         builder = builder
             .pool_max_idle_per_host(0)
@@ -2149,6 +2540,23 @@ fn build_shared_media_http_client(
     builder
         .build()
         .map_err(|_| AppError::BlobStore("failed to build HTTP client".into()))
+}
+
+/// The resolver of a proxied media client. reqwest consults a resolver only
+/// for a direct dial or a local-DNS SOCKS mode; a proxied client takes
+/// neither, so any call here is a bug, and it fails rather than leak a query.
+struct ForbiddenMediaDns;
+
+impl reqwest::dns::Resolve for ForbiddenMediaDns {
+    fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "proxied media clients never resolve names locally",
+            )
+            .into())
+        })
+    }
 }
 
 /// Every media client's policy: the process proxy, no redirects (each hop
@@ -2210,6 +2618,35 @@ pub(super) fn build_pinned_media_http_client_with_proxy_for_test(
     .map_err(|_| AppError::BlobStore("failed to build HTTP client".into()))
 }
 
+/// Fail without network work when the live route refuses `url` (an onion
+/// host with no proxy, an invalid policy).
+fn route_admits(url: &Url) -> Result<(), AttachmentDownloadFailure> {
+    use transport_nostr_adapter::network_policy::{IsolationScope, Route, route_for};
+    let host = url.host_str().ok_or_else(|| {
+        AttachmentDownloadFailure::Stop(AppError::UnsafeMediaFetch(
+            "media URL is missing a host".into(),
+        ))
+    })?;
+    match route_for(
+        host.trim_start_matches('[').trim_end_matches(']'),
+        &IsolationScope::shared(),
+    ) {
+        Route::Refuse(reason) => Err(AttachmentDownloadFailure::Stop(AppError::UnsafeMediaFetch(
+            reason.into(),
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Run `step` unless the route token moves first (`None`).
+async fn before_route_moves<T>(token: (u64, u64), step: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = transport_nostr_adapter::network_policy::route_moved(token) => None,
+        value = step => Some(value),
+    }
+}
+
 async fn resolve_media_host_with(
     url: &Url,
     allow_loopback: bool,
@@ -2241,22 +2678,47 @@ async fn resolve_media_host_with(
     }
 }
 
+/// A response's next chunk, fenced on `client`'s route when given.
+async fn next_chunk(
+    client: Option<&MediaClient>,
+    response: &mut reqwest::Response,
+) -> Result<Option<bytes::Bytes>, AppError> {
+    match client {
+        Some(client) => client.chunk(response).await,
+        None => response.chunk().await.map_err(reqwest_blob_error),
+    }
+}
+
+/// Read a body (tests, and responses that are not routed media).
+#[cfg(test)]
 pub(crate) async fn read_limited_blossom_body(
     response: reqwest::Response,
     max_bytes: u64,
 ) -> Result<Vec<u8>, AppError> {
-    read_limited_blossom_body_until(response, max_bytes, None, None)
+    read_limited_blossom_body_until(None, response, max_bytes, None, None)
+        .await
+        .map_err(AttachmentDownloadFailure::into_error)
+}
+
+/// Read the body of a response `client` sent, fenced on its route.
+async fn read_routed_blossom_body(
+    client: &MediaClient,
+    response: reqwest::Response,
+    max_bytes: u64,
+) -> Result<Vec<u8>, AppError> {
+    read_limited_blossom_body_until(Some(client), response, max_bytes, None, None)
         .await
         .map_err(AttachmentDownloadFailure::into_error)
 }
 
 async fn read_limited_blossom_upload_body(
+    client: &MediaClient,
     response: reqwest::Response,
     max_bytes: u64,
 ) -> Result<Vec<u8>, AppError> {
     tokio::time::timeout(
         MEDIA_HTTP_READ_TIMEOUT,
-        read_limited_blossom_body(response, max_bytes),
+        read_routed_blossom_body(client, response, max_bytes),
     )
     .await
     .map_err(|_| AppError::MediaUploadTimedOut)?
@@ -2265,6 +2727,7 @@ async fn read_limited_blossom_upload_body(
 /// Stream a response under size and first-byte bounds while recording only
 /// aggregate first-byte and body-transfer outcomes.
 async fn read_limited_blossom_body_until(
+    client: Option<&MediaClient>,
     response: reqwest::Response,
     max_bytes: u64,
     first_byte_deadline: Option<tokio::time::Instant>,
@@ -2295,12 +2758,12 @@ async fn read_limited_blossom_body_until(
                 );
                 return Err(AppError::BlobStore("request timed out".into()).into());
             }
-            tokio::time::timeout(remaining, response.chunk())
+            tokio::time::timeout(remaining, next_chunk(client, &mut response))
                 .await
                 .map_err(|_| AppError::BlobStore("request timed out".into()))
-                .and_then(|result| result.map_err(reqwest_blob_error))
+                .and_then(|result| result)
         } else {
-            response.chunk().await.map_err(reqwest_blob_error)
+            next_chunk(client, &mut response).await
         };
         let next = match next_result {
             Ok(next) => next,

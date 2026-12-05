@@ -73,14 +73,17 @@ impl ProductAnalytics {
                 let Ok(client) = pin.build_client() else {
                     return;
                 };
-                let request = client.post(pin.url).header("App-Key", &key).json(&batch);
+                let request = client
+                    .post(pin.url.clone())
+                    .header("App-Key", &key)
+                    .json(&batch);
                 if !permit.valid() || self.clock.monotonic() >= expires {
                     return;
                 }
                 let result = tokio::select! {
                     biased;
                     _ = permit.cancelled() => return,
-                    result = request.send() => result,
+                    result = pin.fenced(request.send()) => result,
                 };
                 if !permit.valid() {
                     return;
@@ -120,7 +123,7 @@ impl ProductAnalytics {
                         s.queue.clear();
                         s.queue_bytes = 0;
                     }
-                    Err(error) if error.is_connect() => {
+                    Err(Some(error)) if error.is_connect() => {
                         retry_delay = Some(1u64 << attempt);
                     }
                     // A server/proxy 5xx can follow an accepted upstream write.

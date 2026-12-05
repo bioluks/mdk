@@ -60,6 +60,11 @@ pub(crate) fn validate_locator(
 /// fragments, and no loopback/private/special-use literal hosts. Unlike Blossom
 /// media locators, explicit non-default HTTPS ports are rejected.
 pub(crate) fn validate_profile_image_fetch_url(url: &Url) -> Result<(), String> {
+    // Profile images stay HTTPS-only, onion hosts included: only Blossom
+    // admits plaintext onion URLs.
+    if url.scheme() != "https" {
+        return Err("URL scheme must be https".into());
+    }
     validate_blossom_fetch_url(url, false)?;
     if let Some(port) = url.port()
         && port != 443
@@ -120,8 +125,14 @@ pub(crate) fn validate_blossom_fetch_url(
         return Err("URL must not include a fragment".into());
     }
     let host = url.host().ok_or("URL must include a host")?;
+    // An onion service is authenticated and encrypted by Tor, so plain
+    // `http://` is its usual form. The route refuses onion hosts without a
+    // proxy, so this never leads to a direct dial or a DNS query.
+    let onion = matches!(host, Host::Domain(domain)
+        if transport_nostr_adapter::network_policy::is_onion_host(domain));
     match url.scheme() {
         "https" => validate_public_or_allowed_loopback_host(host, false),
+        "http" if onion => Ok(()),
         "http" if allow_loopback_http && is_loopback_host(host) => Ok(()),
         "http" => Err("URL scheme must be https".into()),
         _ => Err("URL scheme must be https".into()),

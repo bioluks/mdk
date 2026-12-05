@@ -724,6 +724,7 @@ pub(super) fn valid_range(response: &reqwest::Response, part: &AttachmentPartial
 }
 
 pub(super) async fn read_body(
+    client: &super::blossom::MediaClient,
     mut response: reqwest::Response,
     url: &url::Url,
     max: u64,
@@ -787,12 +788,12 @@ pub(super) async fn read_body(
     let mut first = true;
     loop {
         let next = if first {
-            tokio::time::timeout_at(first_byte_deadline, response.chunk())
+            tokio::time::timeout_at(first_byte_deadline, client.chunk(&mut response))
                 .await
                 .map_err(|_| retry("request timed out"))?
                 .map_err(|_| retry("body transfer failed"))
         } else {
-            tokio::time::timeout(BODY_IDLE_TIMEOUT, response.chunk())
+            tokio::time::timeout(BODY_IDLE_TIMEOUT, client.chunk(&mut response))
                 .await
                 .map_err(|_| retry("body idle timeout"))
                 .and_then(|r| r.map_err(|_| retry("body transfer failed")))

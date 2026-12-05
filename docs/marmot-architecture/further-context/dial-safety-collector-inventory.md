@@ -23,7 +23,7 @@ OTLP export, product analytics, and v5 audit OTLP delivery.
   nonlocal HTTP.
 - Preserve the configured hostname, port, path, and query. Never rewrite the URL to a
   resolved IP; Host and SNI stay hostname-derived.
-- Resolve once per attempt. Validate every DNS answer with
+- On a direct route: resolve once per attempt. Validate every DNS answer with
   `cgka_traits::app_components::reject_non_public_ip`. Empty or mixed-unsafe answers
   reject the whole attempt. Literal IPs skip DNS.
 - Only an explicitly configured exact `localhost` or loopback IP literal gets the
@@ -32,14 +32,23 @@ OTLP export, product analytics, and v5 audit OTLP delivery.
   not receive that exception even when they resolve locally.
 - Private, link-local, CGNAT, metadata, and unsafe IPv6/mapped addresses stay
   forbidden, including under the local-test exception.
-- Pin with `resolve_to_addrs` on a fresh client. There is no DNS cache or
+- On a direct route: pin with `resolve_to_addrs` on a fresh client. There is no DNS cache or
   cross-attempt connection pool; each retry resolves again.
 - Disable automatic redirects and system proxies. Proxy-side DNS would bypass the
   pin. A `3xx` is a non-success status; no request, body, or bearer token is sent to
   the `Location` target, regardless of original or target scheme.
-- The explicit [SOCKS5 policy](../../../crates/marmot-app/README.md#socks5-routing)
-  sends the validated IP through the configured proxy, preserving the pin and
-  Host/SNI. Proxy failure never falls back to a direct connection.
+- Under the [network policy's](../../../crates/marmot-app/README.md#network-policy-and-socks5-routing)
+  proxy, the collector's hostname goes to the proxy (no local resolution or
+  pin), keeping Host/SNI; the DNS-answer and pin checks above apply to direct
+  attempts only, and the names the proxy resolves are the proxy's to vet.
+  URL parsing, the loopback exception, literal-IP vetting, the redirect rule
+  and TLS verification apply to both. Only Preferred mode goes direct, and only
+  while relay dials have marked its proxy down: a collector attempt that cannot
+  reach the proxy fails and does not mark it down itself.
+- Send and read through the pin (`PinnedCollector::send` / `fenced`): a policy change
+  (or a Preferred proxy recovering from its cooldown) cancels a request still in connection setup, upload
+  or body read, so nothing leaves on
+  the route the user left.
 - Keep TLS verification enabled, including for local HTTPS collectors.
 - DNS and connect are bounded at 10 seconds. The helper's request timeout is 30
   seconds. It does not wrap resolve-plus-send in an enclosing attempt deadline.

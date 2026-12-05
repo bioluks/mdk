@@ -206,14 +206,12 @@ impl AuditOtlpSender {
         let Ok(client) = pin.build_client() else {
             return AuditOtlpSendResult::Unknown;
         };
-        let Ok(response) = client
-            .post(pin.url)
+        let request = client
+            .post(pin.url.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .bearer_auth(self.token.as_str())
-            .body(body)
-            .send()
-            .await
-        else {
+            .body(body);
+        let Ok(response) = pin.send(request).await else {
             return AuditOtlpSendResult::Unknown;
         };
         let blocked = AuditOtlpSendResult::Blocked {
@@ -243,7 +241,7 @@ impl AuditOtlpSender {
         if !valid_success_headers {
             return blocked;
         }
-        match response.bytes().await {
+        match pin.fenced(response.bytes()).await {
             Ok(body) if body.as_ref() == b"{}" => AuditOtlpSendResult::Complete,
             Ok(_) => blocked,
             Err(_) => AuditOtlpSendResult::Unknown,

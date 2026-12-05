@@ -2214,7 +2214,7 @@ mod otlp {
             );
             let body = request.encode_to_vec();
             let request = client
-                .post(pin.url)
+                .post(pin.url.clone())
                 .header("content-type", "application/x-protobuf")
                 .bearer_auth(authorization_bearer_token)
                 .body(body);
@@ -2224,7 +2224,7 @@ mod otlp {
             let response = tokio::select! {
                 biased;
                 _ = permit.cancelled() => return Err(RelayExportError::Request),
-                result = request.send() => result,
+                result = pin.send(request) => result,
             }
             .map_err(|_| RelayExportError::Request)?;
             if !response.status().is_success() {
@@ -2627,6 +2627,7 @@ mod otlp {
 
         #[tokio::test(start_paused = true)]
         async fn revocation_cancels_a_resolution_that_has_started() {
+            crate::collector_host_safety::hand_in_direct_http_builder();
             let product = crate::ProductAnalytics::default();
             crate::grant(&product);
             let permit = product.permit().unwrap();

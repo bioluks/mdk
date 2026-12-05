@@ -4,6 +4,7 @@ use nostr::nips::nip44;
 use nostr_sdk::prelude::{Client, ClientNotification};
 use protocol::{Response, matching_response, pairing_response, validated_payload};
 use std::pin::Pin;
+use transport_nostr_adapter::network_policy::IsolationScope;
 
 type Notifications = Pin<Box<dyn Stream<Item = ClientNotification> + Send>>;
 struct Transport {
@@ -13,8 +14,8 @@ struct Transport {
     pairing_reply: Option<(PublicKey, Value)>,
 }
 impl Transport {
-    fn new(proxy: Option<Arc<network_proxy::ProxyConfig>>) -> Self {
-        let client = network_proxy::nostr_builder(Ok(proxy)).build();
+    fn new(scope: IsolationScope) -> Self {
+        let client = transport_nostr_adapter::network_proxy::nostr_builder(scope).build();
         let notifications = Box::pin(client.notifications());
         Self {
             client,
@@ -352,9 +353,13 @@ pub(super) async fn run(
     shared: Arc<Shared>,
     mut commands: mpsc::Receiver<Command>,
     mut changes: watch::Receiver<u64>,
-    proxy: Option<Arc<network_proxy::ProxyConfig>>,
+    scope: IsolationScope,
 ) {
     let mut transport: Option<Transport> = None;
+    // A route change needs nothing here: the relay transport refuses sends
+    // on a socket from the old route and the SDK reconnects through the new
+    // one, keeping this transport's listener, subscriptions and any pairing
+    // reply already received.
     loop {
         let command = tokio::select! {
             biased;
@@ -383,7 +388,7 @@ pub(super) async fn run(
         let result = if let Err(error) = admission {
             Err(error)
         } else {
-            let current = transport.get_or_insert_with(|| Transport::new(proxy.clone()));
+            let current = transport.get_or_insert_with(|| Transport::new(scope.clone()));
             let mut context = Context {
                 id: &command.id,
                 generation: command.generation,
