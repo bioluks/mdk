@@ -19,6 +19,7 @@ use super::host_safety::{
     is_loopback_host, parse_profile_image_fetch_url, parse_profile_image_redirect_url,
     reject_non_public_ip, validate_blossom_fetch_url,
 };
+use crate::network_proxy::{HttpRoute, IsolationScope};
 use crate::performance_timer::PerformanceTimer;
 use crate::{AppError, unix_now_seconds};
 use marmot_observability::AppPerformanceOperation;
@@ -231,20 +232,27 @@ fn dedup_addrs_preserving_order(addrs: impl IntoIterator<Item = SocketAddr>) -> 
 struct SharedMediaClients {
     pins: VettedPins,
     clients: StdMutex<HashMap<(Option<Duration>, bool), reqwest::Client>>,
+    /// Clients that dial through the proxy, by read timeout, built under one
+    /// policy generation; a policy change empties them.
+    proxied: StdMutex<(u64, HashMap<Option<Duration>, reqwest::Client>)>,
     resolver: DnsResolver,
     pooling: MediaPooling,
+    /// The circuit these clients' proxied requests share.
+    scope: IsolationScope,
     /// The clients built, and so connection pools, for tests.
     #[cfg(test)]
     built: std::sync::atomic::AtomicUsize,
 }
 
 impl SharedMediaClients {
-    fn new(resolver: DnsResolver, pooling: MediaPooling) -> Self {
+    fn new(resolver: DnsResolver, pooling: MediaPooling, scope: IsolationScope) -> Self {
         Self {
             pins: VettedPins::default(),
             clients: StdMutex::new(HashMap::new()),
+            proxied: StdMutex::new((0, HashMap::new())),
             resolver,
             pooling,
+            scope,
             #[cfg(test)]
             built: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -273,6 +281,38 @@ impl SharedMediaClients {
             pins.remove(&evicted);
         }
         pins.insert(domain.clone(), addrs);
+    }
+
+    /// The client for `url` when the network policy proxies it: the proxy
+    /// resolves the name, so nothing is resolved or pinned here. `None` when
+    /// `url` goes direct.
+    fn proxied_client(
+        &self,
+        url: &Url,
+        read_timeout: Option<Duration>,
+        allow_loopback: bool,
+    ) -> Result<Option<reqwest::Client>, AppError> {
+        let route = crate::network_proxy::http_route(url, &self.scope, allow_loopback)
+            .map_err(|reason| AppError::UnsafeMediaFetch(reason.into()))?;
+        let HttpRoute::Proxied(proxy) = route else {
+            return Ok(None);
+        };
+        let generation = transport_nostr_adapter::network_policy::generation();
+        let mut proxied = self
+            .proxied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if proxied.0 != generation {
+            *proxied = (generation, HashMap::new());
+        }
+        if let Some(client) = proxied.1.get(&read_timeout) {
+            return Ok(Some(client.clone()));
+        }
+        let client = build_proxied_media_http_client(*proxy, read_timeout, self.pooling)?;
+        proxied.1.insert(read_timeout, client.clone());
+        #[cfg(test)]
+        self.built.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Some(client))
     }
 
     /// The shared client for `read_timeout` and `allow_loopback`, and
@@ -384,7 +424,13 @@ impl BlossomHttpTransport {
         Self {
             inner: Arc::new(BlossomHttpTransportInner {
                 origins: StdMutex::new(HashMap::new()),
-                clients: SharedMediaClients::new(resolver.clone(), MediaPooling::Transport),
+                clients: SharedMediaClients::new(
+                    resolver.clone(),
+                    MediaPooling::Transport,
+                    // One circuit per transport, so one account's media never
+                    // shares an exit with another's.
+                    IsolationScope::ephemeral(),
+                ),
                 resolver,
             }),
             allow_loopback_http,
@@ -472,11 +518,30 @@ impl BlossomHttpTransport {
         )
     }
 
-    /// Return a client pinned to a currently vetted address set for the URL's
-    /// exact origin, refreshing it when the bounded lease expires.
+    /// Return a client for the URL's origin under the current network policy:
+    /// through the proxy (which resolves the name) when the policy routes it
+    /// there, otherwise pinned to a currently vetted address set, refreshing
+    /// it when the bounded lease expires.
     pub(super) async fn client_for_url(&self, url: &Url) -> Result<reqwest::Client, AppError> {
         validate_blossom_fetch_url(url, self.allow_loopback_http)
             .map_err(|err| AppError::UnsafeMediaFetch(format!("unsafe Blossom URL: {err}")))?;
+        let allow_loopback = url.scheme() == "http"
+            && self.allow_loopback_http
+            && url.host().map(is_loopback_host).unwrap_or(false);
+        let read_timeout = match self.kind {
+            MediaHttpKind::Download => Some(self.read_timeout),
+            MediaHttpKind::Upload => None,
+        };
+        // Checked before any cached direct client: once the policy proxies
+        // this origin, a client (and its pooled sockets) built while direct
+        // must not carry another byte.
+        if let Some(client) =
+            self.inner
+                .clients
+                .proxied_client(url, read_timeout, allow_loopback)?
+        {
+            return Ok(client);
+        }
         let origin = MediaOrigin::from_url(url, self.kind)?;
         let generation = {
             let now = Instant::now();
@@ -513,9 +578,6 @@ impl BlossomHttpTransport {
             return Ok(cached.client.clone());
         }
 
-        let allow_loopback = url.scheme() == "http"
-            && self.allow_loopback_http
-            && url.host().map(is_loopback_host).unwrap_or(false);
         let mut pin = resolve_media_host_with(url, allow_loopback, &self.inner.resolver).await?;
         if let Some((_, addresses)) = &mut pin {
             *addresses = dedup_addrs_preserving_order(std::mem::take(addresses));
@@ -528,10 +590,6 @@ impl BlossomHttpTransport {
             self.inner.clients.pin(cached.pin.as_ref());
             return Ok(cached.client.clone());
         }
-        let read_timeout = match self.kind {
-            MediaHttpKind::Download => Some(self.read_timeout),
-            MediaHttpKind::Upload => None,
-        };
         // Vetted before the client is handed out, so the pooled client dials
         // only this set for the domain from here on.
         self.inner.clients.pin(pin.as_ref());
@@ -2001,7 +2059,11 @@ fn validated_media_domain_pin(
 /// session, so nothing links one caller's fetch to another's (mdk#3805).
 static UNPOOLED_PROFILE_MEDIA_HTTP: std::sync::LazyLock<SharedMediaClients> =
     std::sync::LazyLock::new(|| {
-        SharedMediaClients::new(system_dns_resolver(), MediaPooling::Unpooled)
+        SharedMediaClients::new(
+            system_dns_resolver(),
+            MediaPooling::Unpooled,
+            IsolationScope::anonymous("profile-image"),
+        )
     });
 
 /// A client for one profile-image hop out of `clients`, `url`'s host vetted
@@ -2010,6 +2072,9 @@ async fn media_http_client_for_profile(
     url: &Url,
     clients: &SharedMediaClients,
 ) -> Result<reqwest::Client, AppError> {
+    if let Some(client) = clients.proxied_client(url, Some(MEDIA_HTTP_READ_TIMEOUT), false)? {
+        return Ok(client);
+    }
     let pin = resolve_media_host_for_profile(url, &clients.resolver).await?;
     clients.pin(pin.as_ref());
     Ok(clients.client(Some(MEDIA_HTTP_READ_TIMEOUT), false)?.0)
@@ -2107,7 +2172,11 @@ async fn media_http_client_for_url(
 ) -> Result<reqwest::Client, AppError> {
     static TEST_MEDIA_HTTP: std::sync::LazyLock<SharedMediaClients> =
         std::sync::LazyLock::new(|| {
-            SharedMediaClients::new(system_dns_resolver(), MediaPooling::Unpooled)
+            SharedMediaClients::new(
+                system_dns_resolver(),
+                MediaPooling::Unpooled,
+                IsolationScope::shared(),
+            )
         });
     let pin = resolve_pinned_media_host_for_url(url, allow_loopback_http).await?;
     let allow_loopback = url.scheme() == "http"
@@ -2139,8 +2208,30 @@ fn build_shared_media_http_client(
     read_timeout: Option<Duration>,
     pooling: MediaPooling,
 ) -> Result<reqwest::Client, AppError> {
-    let mut builder = media_http_builder(reqwest::Client::builder(), read_timeout)?
+    let builder = media_http_builder(reqwest::Client::builder(), read_timeout)?
         .dns_resolver(Arc::new(resolver));
+    finish_media_http_client(builder, pooling)
+}
+
+/// A media client that sends every request through `proxy`. It has no DNS
+/// resolver of its own: `socks5h` hands the hostname to the proxy, and a
+/// resolver here could only ever leak a lookup.
+#[allow(clippy::disallowed_methods)]
+fn build_proxied_media_http_client(
+    proxy: reqwest::Proxy,
+    read_timeout: Option<Duration>,
+    pooling: MediaPooling,
+) -> Result<reqwest::Client, AppError> {
+    let builder = media_http_builder(reqwest::Client::builder(), read_timeout)?
+        .proxy(proxy)
+        .dns_resolver(Arc::new(ForbiddenMediaDns));
+    finish_media_http_client(builder, pooling)
+}
+
+fn finish_media_http_client(
+    mut builder: reqwest::ClientBuilder,
+    pooling: MediaPooling,
+) -> Result<reqwest::Client, AppError> {
     if pooling == MediaPooling::Unpooled {
         builder = builder
             .pool_max_idle_per_host(0)
@@ -2149,6 +2240,23 @@ fn build_shared_media_http_client(
     builder
         .build()
         .map_err(|_| AppError::BlobStore("failed to build HTTP client".into()))
+}
+
+/// The resolver of a proxied media client. reqwest consults a resolver only
+/// for a direct dial or a local-DNS SOCKS mode; a proxied client takes
+/// neither, so any call here is a bug, and it fails rather than leak a query.
+struct ForbiddenMediaDns;
+
+impl reqwest::dns::Resolve for ForbiddenMediaDns {
+    fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "proxied media clients never resolve names locally",
+            )
+            .into())
+        })
+    }
 }
 
 /// The TLS configuration reqwest builds for its rustls backend (the bundled

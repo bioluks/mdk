@@ -75,14 +75,15 @@ pub trait RelayExportGate: Send + Sync {
     fn export_allowed(&self) -> bool;
 }
 
-/// Every relay client the plane builds routes through the process SOCKS5
-/// configuration: the same adapter builder `marmot-app`'s
+/// Every relay client the plane builds routes through the process network
+/// policy: the same adapter builder `marmot-app`'s
 /// `network_proxy::nostr_builder` returns, called here so the plane does not
-/// depend on the app for it.
-pub(crate) fn nostr_builder() -> nostr_sdk::prelude::ClientBuilder {
-    transport_nostr_adapter::network_proxy::nostr_builder(
-        transport_nostr_adapter::network_proxy::socks5_proxy(),
-    )
+/// depend on the app for it. `scope` keeps unrelated traffic on separate Tor
+/// circuits when circuit isolation is on.
+pub(crate) fn nostr_builder(
+    scope: transport_nostr_adapter::network_policy::IsolationScope,
+) -> nostr_sdk::prelude::ClientBuilder {
+    transport_nostr_adapter::network_proxy::nostr_builder(scope)
 }
 
 pub use delivery_spill::{AccountDeliverySpillStore, DeliverySpillDisposition};
@@ -1956,11 +1957,14 @@ impl MarmotRelayPlane {
             .account
             .entry(key)
             .or_insert_with(|| {
-                let builder = nostr_builder().authenticator(
-                    nostr_sdk::authenticator::SignerAuthenticator::new(
-                        transport_nostr_peeler::SdkSigner(signer.clone()),
+                let builder = nostr_builder(
+                    transport_nostr_adapter::network_policy::IsolationScope::account(
+                        &account_id_hex.to_ascii_lowercase(),
                     ),
-                );
+                )
+                .authenticator(nostr_sdk::authenticator::SignerAuthenticator::new(
+                    transport_nostr_peeler::SdkSigner(signer.clone()),
+                ));
                 let account_id =
                     MemberId::new(hex::decode(account_id_hex).expect("validated account identity"));
                 ManagedSdkPublishClient::new(
@@ -2089,7 +2093,9 @@ impl MarmotRelayPlane {
         let anonymous_publish_client = self.inner.transport.sdk_relay_client.as_ref().map(|_| {
             let client = ManagedSdkPublishClient::new(
                 account_id.clone(),
-                NostrSdkRelayClient::from_builder(nostr_builder()),
+                NostrSdkRelayClient::from_builder(nostr_builder(
+                    transport_nostr_adapter::network_policy::IsolationScope::anonymous("publish"),
+                )),
                 &self.inner.transport,
             );
             let mut by_account = self

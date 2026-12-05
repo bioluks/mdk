@@ -181,8 +181,8 @@ async fn open_ranking_http_client(
     }
     #[allow(clippy::disallowed_methods)]
     let builder = reqwest::Client::builder();
-    let mut builder = http_builder(builder)
-        .map_err(str::to_owned)?
+    let (builder, proxied) = http_builder(builder, url).map_err(str::to_owned)?;
+    let mut builder = builder
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(OPEN_RANKING_TIMEOUT)
         .read_timeout(OPEN_RANKING_TIMEOUT)
@@ -191,7 +191,9 @@ async fn open_ranking_http_client(
         .no_brotli()
         .no_zstd()
         .no_deflate();
-    if let Some((domain, addresses)) = resolve_open_ranking_host(url).await? {
+    // Under a proxy, the proxy resolves the name; resolving here too would
+    // send the query the proxy exists to hide.
+    if !proxied && let Some((domain, addresses)) = resolve_open_ranking_host(url).await? {
         builder = builder.resolve_to_addrs(&domain, &addresses);
     }
     builder

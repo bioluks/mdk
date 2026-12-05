@@ -62,6 +62,9 @@ reqwest.workspace = true
 # (its ring provider and bundled roots), so no new package builds (mdk#3805).
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 webpki-roots = "1"
+# The network check's one TLS request over its own SOCKS5 tunnel; the same
+# version tokio-tungstenite already brings in.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 rusqlite.workspace = true
 secp256k1 = "0.30"
 serde.workspace = true
