@@ -8,7 +8,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use transport_nostr_adapter::network_policy::{IsolationScope, NetworkPolicy, Route, route_with};
+use transport_nostr_adapter::network_policy::{
+    IsolationScope, NetworkPolicy, ProxyMode, Route, route_with,
+};
 use transport_nostr_adapter::network_proxy::socks5_connect;
 
 /// The Tor Project's own "am I on Tor" endpoint. It answers
@@ -50,7 +52,11 @@ pub struct NetworkCheck {
 }
 
 /// Check `policy` without applying it.
-pub async fn check_network_policy(policy: NetworkPolicy) -> NetworkCheck {
+pub async fn check_network_policy(mut policy: NetworkPolicy) -> NetworkCheck {
+    // A draft check must use its proxy even during the live policy's cooldown.
+    if policy.mode == ProxyMode::Preferred {
+        policy.mode = ProxyMode::Required;
+    }
     match tokio::time::timeout(CHECK_TIMEOUT, check(Arc::new(policy))).await {
         Ok(check) => check,
         Err(_) => NetworkCheck {
@@ -172,7 +178,7 @@ fn parse_is_tor(response: &[u8]) -> Result<bool, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use transport_nostr_adapter::network_policy::{ProxyConfig, ProxyMode};
+    use transport_nostr_adapter::network_policy::ProxyConfig;
 
     #[test]
     fn reads_the_tor_check_answer() {
@@ -196,6 +202,51 @@ mod tests {
         let check = check_network_policy(NetworkPolicy::direct()).await;
         assert_eq!(check.outcome, NetworkCheckOutcome::Direct);
         assert_eq!(check.latency_ms, None);
+    }
+
+    #[tokio::test]
+    async fn preferred_check_ignores_live_proxy_cooldown() {
+        const CHILD: &str = "WN_CHECK_COOLDOWN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "network_check::tests::preferred_check_ignores_live_proxy_cooldown",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let proxy = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut hello = [0; 3];
+            client.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            client.write_all(&[5, 255]).await.unwrap();
+        });
+        transport_nostr_adapter::network_policy::mark_proxy_unreachable();
+        let check = check_network_policy(NetworkPolicy {
+            mode: ProxyMode::Preferred,
+            proxy: Some(ProxyConfig {
+                addr,
+                credentials: None,
+            }),
+            isolate_circuits: false,
+        })
+        .await;
+        assert_eq!(check.outcome, NetworkCheckOutcome::AuthenticationFailed);
+        proxy.await.unwrap();
     }
 
     #[tokio::test]

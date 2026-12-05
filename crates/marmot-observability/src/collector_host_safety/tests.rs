@@ -356,6 +356,13 @@ async fn clients_fail_closed_until_the_first_builder_policy_is_installed() {
         let error = pin.build_client().unwrap_err();
         assert_eq!(error.to_string(), "collector request failed");
         assert_eq!(format!("{error:?}"), "CollectorRequestError");
+        assert!(
+            resolve_with("https://collector.example/v1/metrics", |_, _| async {
+                panic!("a refused route must not resolve the hostname locally")
+            })
+            .await
+            .is_err()
+        );
 
         // A later permissive registration cannot replace the original policy.
         hand_in_http_route(|_| Ok(None));

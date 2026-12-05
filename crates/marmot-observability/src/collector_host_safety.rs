@@ -177,7 +177,10 @@ where
     let port = url.port_or_known_default().ok_or(CollectorRequestError)?;
     // Proxied: the proxy resolves the name. No policy handed in yet: pin
     // locally; `build_client` refuses until one is.
-    if !loopback && let Some(proxy) = http_route(&url).ok().flatten() {
+    if !loopback
+        && let Some(route) = HTTP_ROUTE.get()
+        && let Some(proxy) = route(&url).map_err(|_| CollectorRequestError)?
+    {
         return Ok(PinnedCollector {
             url,
             addrs: None,

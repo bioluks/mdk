@@ -192,7 +192,8 @@ pub unsafe extern "C" fn marmot_check_network_policy(
             Ok(policy) => policy,
             Err(status) => return status,
         };
-        let runtime = match tokio::runtime::Builder::new_current_thread()
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
         {
@@ -205,6 +206,7 @@ pub unsafe extern "C" fn marmot_check_network_policy(
         let result = crate::block_on_handle(runtime.handle(), async {
             NetworkChecker::new()?.check(policy).await
         });
+        crate::shutdown_client_runtime(runtime);
         match result {
             Ok(check) => {
                 let value = MarmotNetworkCheck {
@@ -279,5 +281,37 @@ mod tests {
         );
         assert_eq!(check.outcome, 0);
         assert_eq!(check.latency_ms, -1);
+    }
+
+    #[test]
+    fn check_drives_the_socks_handshake() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = CString::new(listener.local_addr().unwrap().to_string()).unwrap();
+        let proxy = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut hello = [0; 3];
+            client.read_exact(&mut hello).unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            client.write_all(&[5, 255]).unwrap();
+        });
+        let policy = MarmotNetworkPolicy {
+            mode: MARMOT_NETWORK_MODE_REQUIRED,
+            proxy_endpoint: endpoint.as_ptr(),
+            username: std::ptr::null(),
+            password: std::ptr::null(),
+            isolate_circuits: 0,
+        };
+        let mut check = MarmotNetworkCheck::default();
+        assert_eq!(
+            unsafe { marmot_check_network_policy(&policy, &mut check) },
+            MarmotStatus::Ok
+        );
+        assert_eq!(check.outcome, 4);
+        proxy.join().unwrap();
     }
 }
