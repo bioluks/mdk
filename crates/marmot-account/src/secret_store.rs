@@ -334,6 +334,117 @@ impl AccountSecretStore for KeychainSecretStore {
     }
 }
 
+/// Platform-keyring storage for nonsecret network policy metadata and proxy credentials.
+///
+/// Policy itself belongs in the account's shared database; only the credential
+/// pair associated with a policy identifier is stored here.
+#[derive(Clone, Debug)]
+pub struct NetworkPolicySecrets {
+    service_name: String,
+}
+
+impl NetworkPolicySecrets {
+    pub fn new(service_name: impl Into<String>) -> AccountHomeResult<Self> {
+        let service_name = service_name.into().trim().to_owned();
+        if service_name.is_empty() {
+            return Err(AccountHomeError::EmptySecretStoreService);
+        }
+        initialize_keyring_store()?;
+        Ok(Self { service_name })
+    }
+
+    pub fn write(
+        &self,
+        credential_id: &str,
+        username: &str,
+        password: &str,
+    ) -> AccountHomeResult<()> {
+        Self::validate_credential_id(credential_id)?;
+        // Length prefixes avoid delimiter collisions and preserve empty fields.
+        let secret = Zeroizing::new(format!(
+            "network-policy-credential-v1:{}:{}:{}:{}",
+            username.len(),
+            username,
+            password.len(),
+            password
+        ));
+        write_keyring_secret(&self.service_name, credential_id, secret.as_str())
+    }
+
+    pub fn read(
+        &self,
+        credential_id: &str,
+    ) -> AccountHomeResult<Option<(Zeroizing<String>, Zeroizing<String>)>> {
+        Self::validate_credential_id(credential_id)?;
+        let secret = Zeroizing::new(
+            match self.entry_for_credential(credential_id)?.get_password() {
+                Ok(secret) => secret,
+                Err(keyring_core::Error::NoEntry) => return Ok(None),
+                Err(error) => return Err(map_keyring_error(error)),
+            },
+        );
+        match secret.strip_prefix("network-policy-credential-v1:") {
+            Some(payload) => Ok(Some(Self::decode(payload)?)),
+            None => Err(AccountHomeError::SecretStore(
+                "invalid network policy credential encoding".into(),
+            )),
+        }
+    }
+
+    pub fn clear(&self, credential_id: &str) -> AccountHomeResult<()> {
+        Self::validate_credential_id(credential_id)?;
+        KeychainSecretStore::remove_entry(self.entry_for_credential(credential_id)?)
+    }
+
+    fn entry_for_credential(&self, credential_id: &str) -> AccountHomeResult<keyring_core::Entry> {
+        build_keyring_entry(&self.service_name, credential_id)
+    }
+
+    fn validate_credential_id(credential_id: &str) -> AccountHomeResult<()> {
+        if credential_id.is_empty()
+            || credential_id.len() > 128
+            || !credential_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(AccountHomeError::SecretStore(
+                "invalid network policy credential id".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn decode(payload: &str) -> AccountHomeResult<(Zeroizing<String>, Zeroizing<String>)> {
+        let (username_len, rest) = payload.split_once(':').ok_or_else(Self::invalid_encoding)?;
+        let username_len = username_len
+            .parse::<usize>()
+            .map_err(|_| Self::invalid_encoding())?;
+        let rest = rest.as_bytes();
+        if username_len >= rest.len() || rest[username_len] != b':' {
+            return Err(Self::invalid_encoding());
+        }
+        let username =
+            std::str::from_utf8(&rest[..username_len]).map_err(|_| Self::invalid_encoding())?;
+        let rest =
+            std::str::from_utf8(&rest[username_len + 1..]).map_err(|_| Self::invalid_encoding())?;
+        let (password_len, password) = rest.split_once(':').ok_or_else(Self::invalid_encoding)?;
+        let password_len = password_len
+            .parse::<usize>()
+            .map_err(|_| Self::invalid_encoding())?;
+        if password.len() != password_len {
+            return Err(Self::invalid_encoding());
+        }
+        Ok((
+            Zeroizing::new(username.to_owned()),
+            Zeroizing::new(password.to_owned()),
+        ))
+    }
+
+    fn invalid_encoding() -> AccountHomeError {
+        AccountHomeError::SecretStore("invalid network policy credential encoding".into())
+    }
+}
+
 pub(crate) fn stored_secret_version() -> u32 {
     1
 }
@@ -347,6 +458,85 @@ mod tests {
     use super::*;
     use crate::io::overwrite_file_with_zeros;
     use std::fs;
+
+    fn network_policy_store() -> NetworkPolicySecrets {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        NetworkPolicySecrets::new(format!(
+            "mdk-test-network-policy-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn network_policy_secrets_round_trip_and_report_missing() {
+        let store = network_policy_store();
+        assert!(store.read("credential-1").unwrap().is_none());
+
+        store
+            .write("credential-1", "user:name", "p@ss:word\nwith\u{0}bytes")
+            .unwrap();
+        let (username, password) = store.read("credential-1").unwrap().unwrap();
+        assert_eq!(username.as_str(), "user:name");
+        assert_eq!(password.as_str(), "p@ss:word\nwith\u{0}bytes");
+
+        store.write("credential-1", "", "").unwrap();
+        let (username, password) = store.read("credential-1").unwrap().unwrap();
+        assert_eq!(username.as_str(), "");
+        assert_eq!(password.as_str(), "");
+    }
+
+    #[test]
+    fn network_policy_secrets_reject_an_overflowing_length() {
+        let store = network_policy_store();
+        store.write("credential", "user", "password").unwrap();
+        let entry = store.entry_for_credential("credential").unwrap();
+        entry
+            .set_password(&format!(
+                "network-policy-credential-v1:{}:x",
+                usize::MAX
+            ))
+            .unwrap();
+        assert!(store.read("credential").is_err());
+    }
+    fn network_policy_secrets_clear_is_idempotent_and_scoped() {
+        let store = network_policy_store();
+        store.write("one", "user", "password").unwrap();
+        store.write("two", "other", "secret").unwrap();
+
+        store.clear("one").unwrap();
+        store.clear("one").unwrap();
+        assert!(store.read("one").unwrap().is_none());
+        assert!(store.read("two").unwrap().is_some());
+    }
+
+    #[test]
+    fn network_policy_secrets_validate_service_and_credential_ids() {
+        assert!(NetworkPolicySecrets::new("  ").is_err());
+        let store = network_policy_store();
+        for id in ["", "has space", "slash/id", "unicodé", &"a".repeat(129)] {
+            assert!(store.write(id, "user", "password").is_err());
+            assert!(store.read(id).is_err());
+            assert!(store.clear(id).is_err());
+        }
+        for id in ["a", &"A".repeat(128), "abc-DEF_123.xyz"] {
+            assert!(store.write(id, "user", "password").is_ok());
+        }
+    }
+
+    #[test]
+    fn network_policy_secrets_debug_does_not_expose_credentials() {
+        let store = network_policy_store();
+        store
+            .write("credential", "private-user", "private-password")
+            .unwrap();
+        let debug = format!("{store:?}");
+        assert!(!debug.contains("private-user"));
+        assert!(!debug.contains("private-password"));
+        assert!(store.read("credential").unwrap().is_some());
+    }
 
     #[test]
     fn overwrite_file_with_zeros_replaces_all_bytes_in_place() {

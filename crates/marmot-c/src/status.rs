@@ -250,6 +250,8 @@ pub enum MarmotStatus {
     /// A relay check of the account is running; nothing more was checked.
     /// Ask again once its rows stop saying `checking`.
     RelayCheckRunning = 135,
+    /// A saved network policy or its credentials could not be read or installed.
+    NetworkPolicyUnavailable = 136,
 }
 
 thread_local! {

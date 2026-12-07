@@ -77,7 +77,12 @@ mod user_blocks;
 pub use runtime::RuntimeBlockListSubscription;
 pub use user_blocks::{BlockListSnapshot, BlockedUser};
 mod app_outcome;
+mod network_check;
+mod network_policy;
 mod network_proxy;
+pub use network_check::{NetworkCheckOutcome, check_network_policy};
+pub use network_policy::{install_network_policy, load_network_policy, set_network_policy};
+pub use transport_nostr_adapter::network_proxy::NetworkPolicy;
 mod performance_timer;
 mod usage_diagnostics;
 pub use usage_diagnostics::configure_product_analytics_from_environment;
@@ -2253,9 +2258,12 @@ impl MarmotApp {
         account_home: AccountHome,
         config: MarmotAppConfig,
     ) -> Result<Self, AppError> {
-        network_proxy::socks5_proxy().map_err(network_proxy::config_error)?;
         let root = root.as_ref().to_path_buf();
         let lease = MarmotRootRuntimeLease::try_acquire(&root)?;
+        // Every process (including notification extensions and workers) loads
+        // the installation policy before a relay plane or HTTP client exists.
+        // An unreadable saved policy fails closed here.
+        network_policy::install_network_policy(&root, &config.deployment.keychain_service)?;
         audit_log::cleanup_legacy_audit_logs(&root);
         if account_home.root() == root
             && let Err(_err) = account_home.reconcile_pending_credential_cleanups()

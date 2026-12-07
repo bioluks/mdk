@@ -213,8 +213,9 @@ pub use shared::{
     DirectoryPresentation, DirectoryPresentationChanges, PublicDirectoryProfileRecord,
     PublicDirectoryUserRecord, PublicKeyPackageBarrierKind, PublicKeyPackageBarrierRecord,
     PublicKeyPackageEvidenceSnapshot, PublicKeyPackageReplacementRecord, SqliteSharedStorage,
-    StoredAuditLogRetention, StoredAuditLogSettings, StoredRelayTelemetrySettings,
-    StoredUsageDiagnosticsSettings, public_key_package_evidence_retained,
+    StoredAuditLogRetention, StoredAuditLogSettings, StoredNetworkPolicy,
+    StoredRelayTelemetrySettings, StoredUsageDiagnosticsSettings,
+    public_key_package_evidence_retained,
 };
 
 pub(crate) use base::codec::{

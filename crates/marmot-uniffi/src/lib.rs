@@ -45,6 +45,7 @@ pub use conversions::PendingWelcomeDeliveryFfi;
 mod errors;
 mod external_signer;
 mod markdown;
+pub mod network;
 mod nip46;
 mod secret_store;
 pub mod subscriptions;
@@ -63,6 +64,10 @@ pub use markdown::{
     MarkdownDocumentFfi, MarkdownInlineFfi, MarkdownLinkDestinationKindFfi, MarkdownListItemFfi,
     MarkdownListKindFfi, MarkdownNostrEntityFfi, MarkdownNostrHrpFfi, MarkdownTableCellFfi,
     MarkdownTimestampStyleFfi,
+};
+pub use network::{
+    NetworkCheckOutcomeFfi, NetworkModeFfi, NetworkPolicyFfi, NetworkStatusFfi,
+    check_network_policy, load_network_policy, network_status, set_network_policy,
 };
 pub use nip46::{
     Nip46ErrorFfi, Nip46PermissionsFfi, Nip46SessionFfi, Nip46StateFfi, Nip46StatusFfi,

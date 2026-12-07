@@ -1,14 +1,8 @@
 //! Explicit process-wide SOCKS5 routing. HTTP keeps its validated DNS pins;
 //! relay hostnames are resolved by the proxy through the SDK's SOCKS5 transport.
 
-use std::net::SocketAddr;
-
 use nostr_sdk::prelude::ClientBuilder;
 use transport_nostr_adapter::network_proxy as process_proxy;
-
-pub(crate) fn socks5_proxy() -> Result<Option<SocketAddr>, &'static str> {
-    process_proxy::socks5_proxy().map(|config| config.map(|config| config.addr))
-}
 
 pub(crate) fn config_error(detail: &'static str) -> crate::AppError {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, detail).into()

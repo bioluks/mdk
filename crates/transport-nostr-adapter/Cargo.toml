@@ -31,7 +31,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tokio-happy-eyeballs = { workspace = true, optional = true }
-tokio-socks = { workspace = true, optional = true }
+tokio-socks = { workspace = true, features = ["tor"], optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 tokio-util.workspace = true
 tracing.workspace = true

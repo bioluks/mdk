@@ -298,8 +298,13 @@ pub(crate) async fn upload_profile_image_with_policy(
     .await?;
     let parsed = url::Url::parse(&url)
         .map_err(|_| AppError::BlobStore("upload returned an invalid image URL".into()))?;
-    host_safety::validate_blossom_fetch_url(&parsed, allow_loopback_http)
-        .map_err(|_| AppError::BlobStore("upload returned an unsafe image URL".into()))?;
+    if allow_loopback_http && host_safety::is_loopback_http_endpoint(parsed.as_str()) {
+        // The existing dev-only loopback exception stays separate from the
+        // production profile fetch rules.
+    } else {
+        host_safety::validate_profile_image_fetch_url(&parsed)
+            .map_err(|_| AppError::BlobStore("upload returned an unsafe image URL".into()))?;
+    }
     Ok(url)
 }
 

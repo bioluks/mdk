@@ -3128,6 +3128,35 @@ Fetch one referenced event from at most two safe relay hints plus the configured
 </details>
 
 <details>
+<summary>network.rs</summary>
+
+### `set_network_policy`
+
+**Current free function.** Generated Swift/Kotlin name: `setNetworkPolicy`. **C:** `marmot_set_network_policy`.
+
+Validate and persist an installation-wide policy, then install it before constructing any client. `Off` ignores the proxy fields. `Required` needs a numeric IP:port with a nonzero port; username/password must both be empty or both nonempty, and `tor_egress` enables Tor-specific remote resolution. Credentials live in the platform keychain, not the shared policy row. Replacing a different installed policy requires a process restart; refusal leaves the saved row unchanged. This synchronous storage/keychain call must run off the UI thread.
+
+### `load_network_policy`
+
+**Current free function.** Generated Swift/Kotlin name: `loadNetworkPolicy`. **C:** `marmot_load_network_policy`.
+
+Read the saved policy without installing it. `None` means no saved override and the legacy environment fallback still applies; it does not mean direct mode. The returned record never contains credentials: username/password are empty. Call `network_status` for the `authenticated` presence flag. Storage or credential failures throw rather than silently selecting direct mode. Synchronous; run off the UI thread.
+
+### `network_status`
+
+**Current free function.** Generated Swift/Kotlin name: `networkStatus`. **C:** `marmot_network_status`.
+
+Report the installed/current process policy, initializing the legacy environment fallback if needed. No credentials are exposed and no route connectivity is implied. Invalid environment configuration is an error, never a direct-mode report.
+
+### `check_network_policy`
+
+**Current free function.** Generated Swift/Kotlin name: `checkNetworkPolicy`. **C:** `marmot_check_network_policy`.
+
+Probe a candidate without installing it. `Off` performs no I/O; invalid candidates return `InvalidCandidate`. A valid candidate uses only that proxy, never a direct fallback. `Tor`/`NotTor` report the fixed check origin's answer, not an attestation of the proxy's broader egress policy; timeouts and unexpected responses are distinct outcomes.
+
+</details>
+
+<details>
 <summary>deployment.rs</summary>
 
 ### `marmot_deployment_neutral`

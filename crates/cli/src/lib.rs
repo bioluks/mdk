@@ -1429,12 +1429,12 @@ fn app_for_role(
         deployment.discovery_indexer_relays = value.split(',').map(str::to_owned).collect();
         config = config.with_deployment(deployment);
     }
-    Ok(MarmotApp::with_relays_and_account_home_and_config(
+    Ok(MarmotApp::try_with_relays_and_account_home_and_config(
         home,
         relay.into_iter().collect(),
         account_home,
         config,
-    ))
+    )?)
 }
 
 fn wn_allow_loopback_blob_endpoints() -> bool {

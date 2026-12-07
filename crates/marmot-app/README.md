@@ -142,31 +142,39 @@ already-published KeyPackages. Host callback/NIP-55 login behavior is unchanged.
 See [external signer accounts](../../docs/external-signer-accounts.md#nip-46-sessions)
 for pairing, permission versions, recovery, cancellation, and credential storage.
 
-## SOCKS5 routing
+## Network policy and SOCKS5 routing
 
-Set the process environment before the first network-policy use (including runtime or NIP-46 client construction):
+Hosts install an installation-wide policy before constructing any runtime:
+
+- **Off** connects directly, with the existing DNS validation and pinning.
+- **Required** connects only through the configured numeric SOCKS5 endpoint. It never falls back to direct.
+
+`set_network_policy(root, keychain_service, policy)` stores the non-secret policy in the root's `shared.sqlite3` and
+credentials in the platform keyring. Every process opening that root, including notification extensions and background
+workers, loads and installs it before constructing a relay plane or HTTP client. An unreadable saved policy or missing
+credential fails closed. No stored override preserves the legacy environment fallback; changing an installed policy
+requires a restart.
+
+`tor_egress: true` is an explicit declaration that the endpoint provides Tor egress. Only then may HTTP use Tor's
+`RESOLVE` extension instead of local DNS. The returned address is still validated and pinned, and the HTTP connection
+uses `socks5://` with that IP. Generic SOCKS5 always keeps local resolve/validate/pin behavior. A successful Tor check
+reports whether the connection arrived through Tor; it does not attest the proxy's destination policy.
+
+`check_network_policy(policy)` tests a candidate without installing it. Off does no I/O. Required performs one bounded
+HTTPS request to `check.torproject.org` through the candidate only, with no redirects and a 16 KiB response limit.
+
+The policy covers relays, directory clients, NIP-46 sessions, media, Open Ranking, collectors and audit uploads.
+`ALL_PROXY` cannot replace it and `NO_PROXY` cannot bypass it. Invalid configuration, connection failure and
+authentication rejection never fall back to direct. `.onion` endpoints and Preferred mode are not part of this API.
+
+Legacy environment variables remain supported until a host installs a policy:
 
 | Variable | Value |
 | --- | --- |
-| `WN_SOCKS5_PROXY` | Numeric IP address and nonzero port, such as `127.0.0.1:9050` or `[::1]:9050`. |
-| `WN_SOCKS5_USERNAME` | Optional SOCKS5 username. |
-| `WN_SOCKS5_PASSWORD` | Optional SOCKS5 password. |
-
-Unset or empty values select direct routing when all three variables are empty. With a proxy endpoint, leave both
-credential variables empty for anonymous SOCKS5, or supply both for RFC 1929 username/password authentication. Each
-credential must contain 1 to 255 UTF-8 bytes without NUL. Partial credentials, credentials without an endpoint,
-hostnames, URL-form endpoints, and zero ports are rejected. The first use snapshots the policy for the entire process,
-including invalid configuration. Later environment changes, including clearing these variables, do not change routing
-or unblock an invalid policy. Restart the process to apply a different configuration.
-
-The policy covers relay publishing, account receive/history pools, directory relay clients (including completion-aware
-reads), shared NIP-46 signer sessions, and the shared HTTP clients for media, Open Ranking, and collectors (including audit
-uploads). Completion-aware reads retain pre-admission wire-event counts under the proxy transport. Relay hostnames are
-resolved by the proxy. HTTP clients still resolve and validate destinations locally, then send the pinned IP through
-SOCKS5 while retaining the original HTTP Host header and TLS identity. The proxy is an explicitly trusted egress.
-
-`ALL_PROXY` cannot replace this policy and `NO_PROXY` cannot bypass it. Invalid configuration, connection failure,
-and authentication rejection do not fall back to direct connections.
+| `WN_SOCKS5_PROXY` | Numeric IP and nonzero port, such as `127.0.0.1:9050` or `[::1]:9050`. |
+| `WN_SOCKS5_USERNAME` / `WN_SOCKS5_PASSWORD` | Both empty, or both 1–255 UTF-8 bytes without NUL. |
+| `WN_SOCKS5_TOR` | `1` explicitly enables Tor remote resolution. |
+| `WN_NETWORK_MODE` | `off` selects direct routing before stale proxy settings are read; `required` requires an endpoint. |
 
 ## Local storage
 

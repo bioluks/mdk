@@ -60,6 +60,9 @@ pub(crate) fn validate_locator(
 /// fragments, and no loopback/private/special-use literal hosts. Unlike Blossom
 /// media locators, explicit non-default HTTPS ports are rejected.
 pub(crate) fn validate_profile_image_fetch_url(url: &Url) -> Result<(), String> {
+    if url.scheme() != "https" {
+        return Err("URL scheme must be https".into());
+    }
     validate_blossom_fetch_url(url, false)?;
     if let Some(port) = url.port()
         && port != 443

@@ -3571,6 +3571,37 @@ Replace the largest event, in bytes of serialized event JSON, each listed relay 
 </details>
 
 <details>
+<summary>Network policy</summary>
+
+Set the policy before opening a client. Input records and strings are borrowed; returned records and strings are owned. Credentials are never returned: `authenticated` reports their presence.
+
+### `marmot_set_network_policy`
+
+Validate, persist, and install an installation-wide policy. `MarmotNetworkPolicy.mode` is a `MarmotNetworkMode` discriminant; `tor_egress` is `uint8_t`. All strings must be non-NULL UTF-8. Required mode needs a numeric IP:port with a nonzero port; username/password must both be empty or both nonempty. Off ignores proxy fields. Invalid policies return `MARMOT_STATUS_INVALID_ARGUMENT`. Replacing a different installed policy requires restart and leaves the saved row unchanged.
+
+### `marmot_load_network_policy`
+
+Read the saved policy without installing it. A NULL result with OK means no saved override and the environment fallback still applies. The returned `MarmotNetworkPolicyInfo` has empty username/password; it does not indicate whether credentials exist. Use `marmot_network_status` for `authenticated`. Free a non-NULL result with `marmot_network_policy_free`.
+
+### `marmot_network_policy_free`
+
+Deep-free a saved policy returned by `marmot_load_network_policy`. NULL is a no-op.
+
+### `marmot_network_status`
+
+Report the installed/current process policy without credentials or route state. Free the owned `MarmotNetworkStatus` with `marmot_network_status_free`.
+
+### `marmot_network_status_free`
+
+Deep-free a status returned by `marmot_network_status`. NULL is a no-op.
+
+### `marmot_check_network_policy`
+
+Probe a candidate without installing it, writing a `MarmotNetworkCheckOutcome` discriminant. Invalid input returns `MARMOT_STATUS_INVALID_ARGUMENT`. Off does no I/O. A Required candidate never falls back to direct. The call blocks; run it off the UI thread.
+
+</details>
+
+<details>
 <summary>Backup recovery and observation</summary>
 
 ### `marmot_backup_history_availability`
