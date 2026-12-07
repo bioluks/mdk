@@ -34,7 +34,8 @@ Put new code on the side that owns its tables. `src/base/boundary_tests.rs` fail
 (SQL naming the other side's tables, a `crate::` path or a `self` call into the other side, or a cross-side foreign key
 or trigger) that is missing from `src/cross/allow-list.txt`, and on a listed one that no longer occurs. Do not add a
 line to make a change pass: code that must touch both sides goes in a named `cross/` function, and a new line needs its
-reason in the PR description. A new table needs an owner in `src/base/table_owners.rs`.
+reason in the PR description. A new table needs an owner and a class in `src/base/table_owners.rs`; its doc comment
+says how to pick the class. A `Cache` table also needs its cache in `src/app/caches.rs`.
 
 ## Key files
 
@@ -43,6 +44,7 @@ reason in the PR description. A new table needs an owner in `src/base/table_owne
 | `src/base/connection.rs` | SQLCipher key application, operational PRAGMAs, options, the shared connection (`CloseableConnection`, plus the dedicated WAL read-only companion opened for file-backed WAL databases and closed before the read-write closing checkpoint so UI reads never block on writes or compaction while same-thread transactions keep reading uncommitted writes) and opening an account database. |
 | `src/protocol/handle.rs` | `SqliteAccountStorage`, the engine's handle: open, close and the lifecycle around the shared connection. |
 | `src/app/handle.rs` | `SqliteAppStorage`, the app side's handle over the same connection. |
+| `src/app/caches.rs` | The cache registry (`CACHES`) and `install_caches`, which rebuilds a cache whose version in `cache_schema_versions` differs from its registered one. A cache table changes shape by a version bump and new DDL here, never by a numbered migration; the DDL carries every index and trigger on its tables. |
 | `src/base/codec.rs` | JSON serialization helpers and SQLite error mapping. |
 | `src/base/migrations.rs` | Rust migration runner and migration tests. |
 | `src/base/migrations/baseline.rs` | Fresh-database baseline: an empty account/session database applies `baseline.sql` (the dumped result of migrations through `BASELINE_VERSION`, with `RENEWED_PER_DATABASE` expressions inline and triggers created after seed rows) in one transaction, then replays only later migrations. |
@@ -50,7 +52,7 @@ reason in the PR description. A new table needs an owner in `src/base/table_owne
 | `src/cross/group_writes.rs` | Per-group write counts behind `group_write_generation` (mdk#3273): TEMP triggers on every table a published group answer reads, shared by every connection this process opens on the file and applied when a connection is released outside a transaction (`CloseableConnection::set_hooks`), so a count never moves before its write is visible. A new table such an answer reads needs a trigger here, and `every_write_into_a_covered_table_is_counted` fails until every table that writes it (a cascade, a persistent trigger) is covered too. The KeyPackage count (`key_package_write_count`) moves only on the owned KeyPackage list's inputs, KeyPackage-labelled `openmls_values` rows and `cgka_private_key_packages` (`key_package_tables`), and on every change the counter cannot attribute; it relies on every `openmls_values` row being keyed from its own label (`every_row_is_keyed_from_its_own_label`). The recovery-notice count (`recovery_notice_write_count`) moves on every write to the history notices' inputs (`account_recovery_epoch_gaps` and `account_recovery_copies`), each counted whole (`recovery_notice_tables`), and on every change the counter cannot attribute. A new table the history notices read needs to join that list. A write through a raw `rusqlite::Connection` is not counted: reading the write count checks `PRAGMA data_version`, moves every group for a commit no counted connection made, and panics under test. SQLite also moves `data_version` without a commit hook for a WAL truncate, a `VACUUM` and a rollback whose spill reset the WAL; a counted connection notes each (truncate and vacuum only through `ConnectionGuard::checkpoint_truncate` and `ConnectionGuard::vacuum`, kept so by `only_the_connection_truncates_or_vacuums`), and a move such a note explains still moves every group but is not reported. The check waits for a later read while another counted connection could have moved `data_version` without its note counted yet: busy, inside a transaction, dropped but not yet closed (a registration stays alive until `released` is marked), or registered after the check listed them. A test that writes the file through its own connection while a client runs declares it first (`expect_uncounted_writes_for_test`, by the path SQLite names the file by: symlinks resolved, the file never opened): any `data_version` move then moves every group, and none panics. |
 | `src/cross/trusted_rosters.rs` | The app's read of the engine's committed rosters (mdk#3273 PR 6), bound to the `(group, revision)` pairs one version of marmot-app's read state trusts. A roster matches only at the revision named, and one statement reads them all, so a reader between a roster write and the next publish sees a revision mismatch, never a torn or unvalidated roster. The revision table (`cgka_committed_rosters`) is in `group_writes`' tables; its member rows are not, since every change to them moves the revision in the same transaction. |
 | `src/cross/migrated_template.rs` | Test support: `in_memory_for_test()` copies a migrated template that a test binary's processes share instead of replaying every migration; a copy draws its own per-database values. |
-| `src/base/table_owners.rs`, `src/base/boundary_tests.rs`, `src/cross/allow-list.txt` | The owning side of every table; the boundary tests and the crossings that stay. |
+| `src/base/table_owners.rs`, `src/base/boundary_tests.rs`, `src/cross/allow-list.txt` | The owning side and class of every table; the boundary tests and the crossings that stay. |
 | `src/base/migrations/` | Numbered Rust migration bodies plus upgrade/query-work tests; see its local `AGENTS.md`. |
 | `src/protocol/storage/` | Marmot engine storage tables by concern; see its local `AGENTS.md`. |
 | `src/protocol/storage/snapshots/` | Snapshot/checkpoint capture, restoration and the consistent replay-state fingerprint; see its local `AGENTS.md`. |
@@ -144,7 +146,8 @@ reason in the PR description. A new table needs an owner in `src/base/table_owne
   independently decoded blobs carry artifact-local versions; new `cgka_messages` writes use normalized format 2;
   legacy format-1 rows remain readable and promote atomically on mutation.
 - Keep history-wide format promotion out of account open. The app runtime owns bounded post-readiness scheduling;
-  storage owns only the atomic, idempotent batch and aggregate progress result.
+  storage owns only the atomic, idempotent batch and aggregate progress result. A cache version bump is the one
+  exception: readers need the new shape, so `install_caches` rebuilds the cache at open, before any reader.
 - Never make `record` and normalized message columns competing authorities. In format 2, scalar columns, `payload`,
   and `deferred_peel` are authoritative and `record` is `NULL`.
 - Migration file names use padded numeric prefixes, for example `0001_initial_schema.rs`. Never regenerate a

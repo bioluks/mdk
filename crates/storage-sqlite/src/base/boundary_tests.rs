@@ -19,7 +19,7 @@
 //! app handle, through any receiver counts as reaching the app side. It misses a table name assembled at
 //! run time and a call through another binding of the storage.
 
-use super::table_owners::{Side, TABLE_OWNERS, owner};
+use super::table_owners::{Side, TABLE_OWNERS, TableClass, owner};
 use crate::SqliteAccountStorage;
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
@@ -34,7 +34,7 @@ const ALLOW_LIST_PATH: &str = "src/cross/allow-list.txt";
 #[test]
 fn table_registry_names_every_table() {
     let tables: BTreeSet<String> = fresh_schema().tables;
-    let registered: BTreeSet<String> = TABLE_OWNERS.iter().map(|(t, _)| (*t).to_owned()).collect();
+    let registered: BTreeSet<String> = TABLE_OWNERS.iter().map(|(t, ..)| (*t).to_owned()).collect();
     let unowned: Vec<_> = tables.difference(&registered).collect();
     let gone: Vec<_> = registered.difference(&tables).collect();
     assert!(
@@ -47,6 +47,21 @@ fn table_registry_names_every_table() {
         registered.len(),
         TABLE_OWNERS.len(),
         "a table is registered twice"
+    );
+}
+
+/// `Truth` is the engine's: every `Base` and `Protocol` table, and no app table.
+#[test]
+fn truth_follows_the_side() {
+    let wrong: Vec<_> = TABLE_OWNERS
+        .iter()
+        .filter(|(_, side, class)| {
+            matches!(side, Side::Base | Side::Protocol) != (*class == TableClass::Truth)
+        })
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "src/base/table_owners.rs must class exactly the Base and Protocol tables as Truth: {wrong:?}"
     );
 }
 
@@ -672,13 +687,16 @@ fn root_reexports(lib: &syn::File) -> BTreeMap<String, Side> {
 }
 
 fn tables_in(text: &str) -> impl Iterator<Item = (&'static str, Side)> + '_ {
-    TABLE_OWNERS.iter().copied().filter(move |(table, _)| {
-        text.match_indices(table).any(|(at, _)| {
-            let before = text[..at].chars().next_back();
-            let after = text[at + table.len()..].chars().next();
-            let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-            !word(before) && !word(after)
-        })
+    TABLE_OWNERS.iter().filter_map(move |&(table, side, _)| {
+        text.match_indices(table)
+            .any(|(at, _)| {
+                let before = text[..at].chars().next_back();
+                let after = text[at + table.len()..].chars().next();
+                let word =
+                    |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                !word(before) && !word(after)
+            })
+            .then_some((table, side))
     })
 }
 

@@ -246,8 +246,10 @@ mod pq {
     use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
     use cgka_traits::app_components::{
         ACCOUNT_DEVICES_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID, AppComponentData,
-        DEVICE_ROSTER_COMPONENT_ID, DEVICE_TAG_COMPONENT_ID, DeviceEntryV1, DeviceRosterV1,
-        DeviceSlotId, decode_components_list, default_group_components, encode_device_roster_v1,
+        DEVICE_ROSTER_COMPONENT_ID, DEVICE_TAG_COMPONENT_ID, DeviceEntryV1,
+        DeviceRosterOperationV1, DeviceRosterUpdateV1, DeviceRosterV1, DeviceSlotId,
+        decode_components_list, default_group_components, encode_device_roster_update_v1,
+        encode_device_roster_v1,
     };
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
     use cgka_traits::engine::{
@@ -258,7 +260,7 @@ mod pq {
     use cgka_traits::maintenance::{
         KeyPackageLifecycleState, MaintenancePhase, SystemWallClock, WallClock,
     };
-    use cgka_traits::storage::StorageProvider as _;
+    use cgka_traits::storage::{DeviceGroupWelcomeExpectation, StorageProvider as _};
     use cgka_traits::types::GroupId;
     use openmls::group::MlsGroup;
     use openmls::prelude::{
@@ -318,12 +320,12 @@ mod pq {
         open_multi_suite_on_path_with_components(path, seed, suites, &[])
     }
 
-    async fn deliver_and_settle_commit(
+    fn deliver_and_settle_commit(
         peer: &mut Engine<SqliteAccountStorage>,
         gid: &GroupId,
         commit_msg: TransportMessage,
     ) {
-        let outcome = peer.ingest(commit_msg).await.unwrap();
+        let outcome = peer.ingest(commit_msg).unwrap();
         assert!(
             matches!(outcome, IngestOutcome::Buffered { .. }),
             "expected Buffered commit on ingest, got {outcome:?}"
@@ -384,7 +386,7 @@ mod pq {
             .expect("OpenMLS group exists")
     }
 
-    async fn exchange_message_and_self_update(
+    fn exchange_message_and_self_update(
         sender: &mut Engine<SqliteAccountStorage>,
         receiver: &mut Engine<SqliteAccountStorage>,
         other_peers: &mut [&mut Engine<SqliteAccountStorage>],
@@ -399,22 +401,18 @@ mod pq {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap()
         {
             SendResult::ApplicationMessage { msg, .. } => msg,
             other => panic!("expected ApplicationMessage, got {other:?}"),
         };
         assert_eq!(
-            receiver.ingest(msg.clone()).await.unwrap(),
+            receiver.ingest(msg.clone()).unwrap(),
             IngestOutcome::Processed
         );
         assert_eq!(received_texts(receiver, gid), vec![body.to_string()]);
         for peer in other_peers.iter_mut() {
-            assert_eq!(
-                peer.ingest(msg.clone()).await.unwrap(),
-                IngestOutcome::Processed
-            );
+            assert_eq!(peer.ingest(msg.clone()).unwrap(), IngestOutcome::Processed);
             let _ = received_texts(peer, gid);
         }
 
@@ -422,16 +420,15 @@ mod pq {
             .send(SendIntent::SelfUpdate {
                 group_id: gid.clone(),
             })
-            .await
             .unwrap()
         {
             SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
             other => panic!("expected GroupEvolution on SelfUpdate, got {other:?}"),
         };
-        sender.confirm_published(pending).await.unwrap();
-        deliver_and_settle_commit(receiver, gid, update_msg.clone()).await;
+        sender.confirm_published(pending).unwrap();
+        deliver_and_settle_commit(receiver, gid, update_msg.clone());
         for peer in other_peers.iter_mut() {
-            deliver_and_settle_commit(peer, gid, update_msg.clone()).await;
+            deliver_and_settle_commit(peer, gid, update_msg.clone());
         }
     }
 
@@ -514,8 +511,8 @@ mod pq {
         (commit_msg, welcome_bytes, ratchet_tree_bytes)
     }
 
-    #[tokio::test]
-    async fn multi_suite_account_operates_classical_and_pq_groups_concurrently_across_restart() {
+    #[test]
+    fn multi_suite_account_operates_classical_and_pq_groups_concurrently_across_restart() {
         let dir = tempfile::tempdir().unwrap();
         let alice_db = dir.path().join("alice.sqlite");
         let bob_db = dir.path().join("bob.sqlite");
@@ -645,20 +642,36 @@ mod pq {
             .unwrap()
         );
 
-        // Phase B remains out of scope: each LeafNode advertises ONLY its own ciphersuite.
+        // Phase B: every LeafNode advertises ALL locally supported registered ciphersuites.
+        let expected_leaf_suites = [
+            VerifiableCiphersuite::from(DEFAULT_CIPHERSUITE),
+            VerifiableCiphersuite::from(PQ_SUITE),
+        ];
         assert_eq!(
             parse_mls_key_package(&bob_kp_c)
                 .leaf_node()
                 .capabilities()
                 .ciphersuites(),
-            &[VerifiableCiphersuite::from(DEFAULT_CIPHERSUITE)]
+            &expected_leaf_suites
         );
         assert_eq!(
             parse_mls_key_package(&bob_kp_pq)
                 .leaf_node()
                 .capabilities()
                 .ciphersuites(),
-            &[VerifiableCiphersuite::from(PQ_SUITE)]
+            &expected_leaf_suites
+        );
+        assert_eq!(
+            cgka_engine::key_package_metadata(&bob_kp_c)
+                .unwrap()
+                .advertised_ciphersuites,
+            vec![u16::from(DEFAULT_CIPHERSUITE), u16::from(PQ_SUITE)]
+        );
+        assert_eq!(
+            cgka_engine::key_package_metadata(&bob_kp_pq)
+                .unwrap()
+                .advertised_ciphersuites,
+            vec![u16::from(DEFAULT_CIPHERSUITE), u16::from(PQ_SUITE)]
         );
 
         // Create both 0x0001 and PQ groups from the SAME Alice engine, adding Bob inline.
@@ -674,7 +687,6 @@ mod pq {
                 },
                 DEFAULT_CIPHERSUITE,
             )
-            .await
             .unwrap()
         {
             (gid, SendResult::FoundingGroupCreated { welcomes }) => {
@@ -694,7 +706,6 @@ mod pq {
                 },
                 PQ_SUITE,
             )
-            .await
             .unwrap()
         {
             (gid, SendResult::FoundingGroupCreated { welcomes }) => {
@@ -709,14 +720,14 @@ mod pq {
         );
         assert_eq!(alice.group_ciphersuite(&pq_gid).unwrap(), PQ_SUITE);
 
-        // LeafNode capabilities in each group advertise strictly that group's single ciphersuite.
+        // LeafNode capabilities in each group advertise all locally supported suites.
         assert_eq!(
             load_mls_group(&alice_storage, &classical_gid)
                 .own_leaf_node()
                 .unwrap()
                 .capabilities()
                 .ciphersuites(),
-            &[VerifiableCiphersuite::from(DEFAULT_CIPHERSUITE)]
+            &expected_leaf_suites
         );
         assert_eq!(
             load_mls_group(&alice_storage, &pq_gid)
@@ -724,20 +735,15 @@ mod pq {
                 .unwrap()
                 .capabilities()
                 .ciphersuites(),
-            &[VerifiableCiphersuite::from(PQ_SUITE)]
+            &expected_leaf_suites
         );
 
         // Bob joins both inline.
         assert_eq!(
-            join_raw(&mut bob, classical_welcomes[0].clone())
-                .await
-                .unwrap(),
+            join_raw(&mut bob, classical_welcomes[0].clone()).unwrap(),
             classical_gid
         );
-        assert_eq!(
-            join_raw(&mut bob, pq_welcomes[0].clone()).await.unwrap(),
-            pq_gid
-        );
+        assert_eq!(join_raw(&mut bob, pq_welcomes[0].clone()).unwrap(), pq_gid);
         assert_eq!(
             bob.group_ciphersuite(&classical_gid).unwrap(),
             DEFAULT_CIPHERSUITE
@@ -777,12 +783,8 @@ mod pq {
         // Carol prepares KeyPackages for both suites, gets invited by Alice, and joins both.
         let carol_kp_c = carol
             .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE)
-            .await
             .unwrap();
-        let carol_kp_pq = carol
-            .fresh_key_package_for_ciphersuite(PQ_SUITE)
-            .await
-            .unwrap();
+        let carol_kp_pq = carol.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
 
         let (inv_c_msg, inv_c_welcomes, inv_c_pending) = match alice
             .send(SendIntent::Invite {
@@ -790,7 +792,6 @@ mod pq {
                 key_packages: vec![carol_kp_c],
                 initial_admins: Vec::new(),
             })
-            .await
             .unwrap()
         {
             SendResult::GroupEvolution {
@@ -800,12 +801,10 @@ mod pq {
             } => (msg, seal_and_bind(&mut alice, &welcomes), pending),
             other => panic!("expected GroupEvolution, got {other:?}"),
         };
-        alice.confirm_published(inv_c_pending).await.unwrap();
-        deliver_and_settle_commit(&mut bob, &classical_gid, inv_c_msg).await;
+        alice.confirm_published(inv_c_pending).unwrap();
+        deliver_and_settle_commit(&mut bob, &classical_gid, inv_c_msg);
         assert_eq!(
-            join_raw(&mut carol, inv_c_welcomes[0].clone())
-                .await
-                .unwrap(),
+            join_raw(&mut carol, inv_c_welcomes[0].clone()).unwrap(),
             classical_gid
         );
 
@@ -815,7 +814,6 @@ mod pq {
                 key_packages: vec![carol_kp_pq],
                 initial_admins: Vec::new(),
             })
-            .await
             .unwrap()
         {
             SendResult::GroupEvolution {
@@ -825,21 +823,16 @@ mod pq {
             } => (msg, seal_and_bind(&mut alice, &welcomes), pending),
             other => panic!("expected GroupEvolution, got {other:?}"),
         };
-        alice.confirm_published(inv_pq_pending).await.unwrap();
-        deliver_and_settle_commit(&mut bob, &pq_gid, inv_pq_msg).await;
+        alice.confirm_published(inv_pq_pending).unwrap();
+        deliver_and_settle_commit(&mut bob, &pq_gid, inv_pq_msg);
         assert_eq!(
-            join_raw(&mut carol, inv_pq_welcomes[0].clone())
-                .await
-                .unwrap(),
+            join_raw(&mut carol, inv_pq_welcomes[0].clone()).unwrap(),
             pq_gid
         );
 
         // Supplied-ratchet-tree PQ join: Carol creates a PQ group adding Alice inline,
         // then stages a tree-less Add for Bob; Bob joins via `join_welcome_with_ratchet_tree`.
-        let alice_pq_kp_2 = alice
-            .fresh_key_package_for_ciphersuite(PQ_SUITE)
-            .await
-            .unwrap();
+        let alice_pq_kp_2 = alice.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
         let (pq_treeless_gid, tl_alice_welcomes) = match carol
             .create_group_with_ciphersuite(
                 CreateGroupRequest {
@@ -852,7 +845,6 @@ mod pq {
                 },
                 PQ_SUITE,
             )
-            .await
             .unwrap()
         {
             (gid, SendResult::FoundingGroupCreated { welcomes }) => {
@@ -861,18 +853,13 @@ mod pq {
             other => panic!("expected FoundingGroupCreated, got {other:?}"),
         };
         assert_eq!(
-            join_raw(&mut alice, tl_alice_welcomes[0].clone())
-                .await
-                .unwrap(),
+            join_raw(&mut alice, tl_alice_welcomes[0].clone()).unwrap(),
             pq_treeless_gid
         );
-        let bob_pq_kp_2 = bob
-            .fresh_key_package_for_ciphersuite(PQ_SUITE)
-            .await
-            .unwrap();
+        let bob_pq_kp_2 = bob.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
         let (tl_commit, tl_welcome_bytes, tl_ratchet_tree) =
             commit_treeless_add(&carol, &carol_storage, &pq_treeless_gid, &bob_pq_kp_2);
-        deliver_and_settle_commit(&mut alice, &pq_treeless_gid, tl_commit).await;
+        deliver_and_settle_commit(&mut alice, &pq_treeless_gid, tl_commit);
         let tl_welcome_msg = raw_welcome_message(
             sha256_id(&tl_welcome_bytes),
             tl_welcome_bytes,
@@ -884,7 +871,6 @@ mod pq {
                 raw_unseal(&tl_welcome_msg),
                 Some(&tl_ratchet_tree),
             )
-            .await
             .unwrap(),
             pq_treeless_gid
         );
@@ -897,8 +883,7 @@ mod pq {
             &classical_gid,
             "hello-classical-1",
             1_700_000_001,
-        )
-        .await;
+        );
         exchange_message_and_self_update(
             &mut bob,
             &mut alice,
@@ -906,8 +891,7 @@ mod pq {
             &pq_gid,
             "hello-pq-1",
             1_700_000_002,
-        )
-        .await;
+        );
         exchange_message_and_self_update(
             &mut alice,
             &mut bob,
@@ -915,8 +899,7 @@ mod pq {
             &pq_treeless_gid,
             "hello-pq-treeless-1",
             1_700_000_003,
-        )
-        .await;
+        );
 
         // Restart Alice & Bob from encrypted SQLite files; no extra proof-signer calls on reopen.
         drop(alice);
@@ -955,8 +938,7 @@ mod pq {
             &classical_gid,
             "hello-classical-post-restart",
             1_700_000_010,
-        )
-        .await;
+        );
         exchange_message_and_self_update(
             &mut bob,
             &mut alice,
@@ -964,8 +946,7 @@ mod pq {
             &pq_gid,
             "hello-pq-post-restart",
             1_700_000_011,
-        )
-        .await;
+        );
         exchange_message_and_self_update(
             &mut bob,
             &mut alice,
@@ -973,12 +954,11 @@ mod pq {
             &pq_treeless_gid,
             "hello-pq-treeless-post-restart",
             1_700_000_012,
-        )
-        .await;
+        );
     }
 
-    #[tokio::test]
-    async fn unconfigured_suite_refusals_preserve_key_packages_and_welcome_content_id() {
+    #[test]
+    fn unconfigured_suite_refusals_preserve_key_packages_and_welcome_content_id() {
         let dir = tempfile::tempdir().unwrap();
         let alice_db = dir.path().join("alice.sqlite");
         let bob_db = dir.path().join("bob.sqlite");
@@ -990,10 +970,7 @@ mod pq {
         let (mut bob_pq, _bob_storage, _) =
             open_multi_suite_on_path(&bob_db, b"refuse-bob", &all_suites);
 
-        let bob_pq_kp = bob_pq
-            .fresh_key_package_for_ciphersuite(PQ_SUITE)
-            .await
-            .unwrap();
+        let bob_pq_kp = bob_pq.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
         let bob_pq_kp_ref = key_package_ref_of(&bob_pq_kp);
         drop(bob_pq);
 
@@ -1009,7 +986,6 @@ mod pq {
                 },
                 PQ_SUITE,
             )
-            .await
             .unwrap()
         {
             (gid, SendResult::FoundingGroupCreated { welcomes }) => {
@@ -1026,7 +1002,7 @@ mod pq {
 
         // Outbound explicit-suite calls must fail cleanly with UnsupportedCiphersuite.
         assert!(matches!(
-            bob_classical_only.fresh_key_package_for_ciphersuite(PQ_SUITE).await,
+            bob_classical_only.fresh_key_package_for_ciphersuite(PQ_SUITE),
             Err(EngineError::UnsupportedCiphersuite { got, .. }) if got == u16::from(PQ_SUITE)
         ));
         assert!(matches!(
@@ -1041,8 +1017,7 @@ mod pq {
                         initial_admins: vec![],
                     },
                     PQ_SUITE,
-                )
-                .await,
+                ),
             Err(EngineError::UnsupportedCiphersuite { got, .. }) if got == u16::from(PQ_SUITE)
         ));
         assert!(matches!(
@@ -1066,7 +1041,7 @@ mod pq {
 
         // Direct join_welcome fails with UnsupportedCiphersuite.
         assert!(matches!(
-            join_raw(&mut bob_classical_only, welcome_delivery_1.clone()).await,
+            join_raw(&mut bob_classical_only, welcome_delivery_1.clone()),
             Err(EngineError::UnsupportedCiphersuite { got, required })
                 if got == u16::from(PQ_SUITE) && required == u16::from(DEFAULT_CIPHERSUITE)
         ));
@@ -1078,9 +1053,7 @@ mod pq {
             bob_classical_only.self_id(),
         );
         assert_eq!(
-            ingest_raw(&mut bob_classical_only, welcome_delivery_2.clone())
-                .await
-                .unwrap(),
+            ingest_raw(&mut bob_classical_only, welcome_delivery_2.clone()).unwrap(),
             IngestOutcome::Ignored {
                 category: InputRejectionCategory::UnsupportedRequiredFeature
             }
@@ -1114,9 +1087,7 @@ mod pq {
             bob_reconfigured.self_id(),
         );
         assert_eq!(
-            join_raw(&mut bob_reconfigured, welcome_delivery_3)
-                .await
-                .unwrap(),
+            join_raw(&mut bob_reconfigured, welcome_delivery_3).unwrap(),
             pq_gid
         );
         exchange_message_and_self_update(
@@ -1126,8 +1097,7 @@ mod pq {
             &pq_gid,
             "pq-after-reconfigure",
             1_700_000_020,
-        )
-        .await;
+        );
 
         // Mismatched KeyPackage ciphersuites fail closed pre-mutation on both create and invite.
         let dave_db = dir.path().join("dave.sqlite");
@@ -1135,12 +1105,8 @@ mod pq {
             open_multi_suite_on_path(&dave_db, b"refuse-dave", &all_suites);
         let dave_kp_c = dave
             .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE)
-            .await
             .unwrap();
-        let dave_kp_pq = dave
-            .fresh_key_package_for_ciphersuite(PQ_SUITE)
-            .await
-            .unwrap();
+        let dave_kp_pq = dave.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
         let (alice_classical_gid, _) = alice
             .create_group_with_ciphersuite(
                 CreateGroupRequest {
@@ -1153,7 +1119,6 @@ mod pq {
                 },
                 DEFAULT_CIPHERSUITE,
             )
-            .await
             .unwrap();
         let pq_epoch_before = alice.epoch_state(&pq_gid);
         let pq_members_before = alice.members(&pq_gid).unwrap().len();
@@ -1172,8 +1137,7 @@ mod pq {
                         initial_admins: vec![],
                     },
                     PQ_SUITE,
-                )
-                .await,
+                ),
             Err(EngineError::UnsupportedCiphersuite { got, required })
                 if got == u16::from(DEFAULT_CIPHERSUITE) && required == u16::from(PQ_SUITE)
         ));
@@ -1189,8 +1153,7 @@ mod pq {
                         initial_admins: vec![],
                     },
                     DEFAULT_CIPHERSUITE,
-                )
-                .await,
+                ),
             Err(EngineError::UnsupportedCiphersuite { got, required })
                 if got == u16::from(PQ_SUITE) && required == u16::from(DEFAULT_CIPHERSUITE)
         ));
@@ -1200,8 +1163,7 @@ mod pq {
                     group_id: pq_gid.clone(),
                     key_packages: vec![dave_kp_c],
                     initial_admins: Vec::new(),
-                })
-                .await,
+                }),
             Err(EngineError::UnsupportedCiphersuite { got, required })
                 if got == u16::from(DEFAULT_CIPHERSUITE) && required == u16::from(PQ_SUITE)
         ));
@@ -1211,8 +1173,7 @@ mod pq {
                     group_id: alice_classical_gid.clone(),
                     key_packages: vec![dave_kp_pq],
                     initial_admins: Vec::new(),
-                })
-                .await,
+                }),
             Err(EngineError::UnsupportedCiphersuite { got, required })
                 if got == u16::from(PQ_SUITE) && required == u16::from(DEFAULT_CIPHERSUITE)
         ));
@@ -1246,8 +1207,8 @@ mod pq {
         ));
     }
 
-    #[tokio::test]
-    async fn device_tag_coexists_with_classical_device_group_and_pq_chat_group() {
+    #[test]
+    fn device_tag_coexists_with_classical_device_group_and_pq_chat_group() {
         let dir = tempfile::tempdir().unwrap();
         let alice_db = dir.path().join("alice-tags.sqlite");
         let suites = [DEFAULT_CIPHERSUITE, PQ_SUITE];
@@ -1308,15 +1269,11 @@ mod pq {
                 },
                 DEFAULT_CIPHERSUITE,
             )
-            .await
             .unwrap();
         alice.set_device_tag_group(Some(device_gid)).unwrap();
 
         // A PQ KeyPackage minted under a 0x0001 device group carries a valid device-tag-v1 entry.
-        let tagged_pq_kp = alice
-            .fresh_key_package_for_ciphersuite(PQ_SUITE)
-            .await
-            .unwrap();
+        let tagged_pq_kp = alice.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
         let parsed_pq_kp = parse_mls_key_package(&tagged_pq_kp);
         let kp_dict = parsed_pq_kp
             .leaf_node()
@@ -1353,7 +1310,6 @@ mod pq {
                 },
                 PQ_SUITE,
             )
-            .await
             .unwrap();
         assert_eq!(
             alice
@@ -1370,12 +1326,11 @@ mod pq {
             .send(SendIntent::SelfUpdate {
                 group_id: pq_chat_gid.clone(),
             })
-            .await
             .unwrap()
         else {
             panic!("expected GroupEvolution");
         };
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
         assert_eq!(
             alice
                 .member_device_tag_claim(
@@ -1434,13 +1389,9 @@ mod pq {
                 },
                 PQ_SUITE,
             )
-            .await
             .unwrap();
         alice.set_device_tag_group(Some(pq_device_gid)).unwrap();
-        let untagged_kp = alice
-            .fresh_key_package_for_ciphersuite(PQ_SUITE)
-            .await
-            .unwrap();
+        let untagged_kp = alice.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
         assert_eq!(
             device_tag_claim(parse_mls_key_package(&untagged_kp).leaf_node(), &pq_roster),
             DeviceTagClaim::Unclaimed
@@ -1493,8 +1444,8 @@ mod pq {
         ));
     }
 
-    #[tokio::test]
-    async fn private_key_package_request_for_second_suite_at_cap_does_not_reissue_wrong_suite() {
+    #[test]
+    fn private_key_package_request_for_second_suite_at_cap_does_not_reissue_wrong_suite() {
         use cgka_engine::private_key_packages::{
             MAX_PRIVATE_KEY_PACKAGE_WANT, MAX_RETAINED_PRIVATE_KEY_PACKAGES,
             private_key_package_stock,
@@ -1660,8 +1611,8 @@ mod pq {
         }
     }
 
-    #[tokio::test]
-    async fn pq_group_recovery_grant_round_trips_codec_and_recovers_member() {
+    #[test]
+    fn pq_group_recovery_grant_round_trips_codec_and_recovers_member() {
         use cgka_traits::group_recovery::{
             GroupMemberRecovery, GroupRecoveryBody, GroupRecoveryMessage,
         };
@@ -1679,7 +1630,6 @@ mod pq {
 
         let bob_kp_c = bob
             .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE)
-            .await
             .unwrap();
         let (classical_gid, classical_welcomes) = match alice
             .create_group_with_ciphersuite(
@@ -1693,7 +1643,6 @@ mod pq {
                 },
                 DEFAULT_CIPHERSUITE,
             )
-            .await
             .unwrap()
         {
             (gid, SendResult::FoundingGroupCreated { welcomes }) => {
@@ -1701,14 +1650,9 @@ mod pq {
             }
             other => panic!("expected FoundingGroupCreated, got {other:?}"),
         };
-        join_raw(&mut bob, classical_welcomes[0].clone())
-            .await
-            .unwrap();
+        join_raw(&mut bob, classical_welcomes[0].clone()).unwrap();
 
-        let bob_kp_pq = bob
-            .fresh_key_package_for_ciphersuite(PQ_SUITE)
-            .await
-            .unwrap();
+        let bob_kp_pq = bob.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
         let (pq_gid, pq_welcomes) = match alice
             .create_group_with_ciphersuite(
                 CreateGroupRequest {
@@ -1721,7 +1665,6 @@ mod pq {
                 },
                 PQ_SUITE,
             )
-            .await
             .unwrap()
         {
             (gid, SendResult::FoundingGroupCreated { welcomes }) => {
@@ -1729,7 +1672,7 @@ mod pq {
             }
             other => panic!("expected FoundingGroupCreated, got {other:?}"),
         };
-        join_raw(&mut bob, pq_welcomes[0].clone()).await.unwrap();
+        join_raw(&mut bob, pq_welcomes[0].clone()).unwrap();
 
         // Advance both to EpochId(1) so epoch 1 has an anchor before creating an epoch-1 fork.
         let SendResult::GroupEvolution {
@@ -1740,13 +1683,12 @@ mod pq {
             .send(SendIntent::SelfUpdate {
                 group_id: pq_gid.clone(),
             })
-            .await
             .unwrap()
         else {
             panic!("expected SelfUpdate");
         };
-        alice.confirm_published(setup_pending).await.unwrap();
-        deliver_and_settle_commit(&mut bob, &pq_gid, setup_commit).await;
+        alice.confirm_published(setup_pending).unwrap();
+        deliver_and_settle_commit(&mut bob, &pq_gid, setup_commit);
         assert_eq!(bob.epoch(&pq_gid).unwrap(), EpochId(2));
 
         // Both sides fork at EpochId(2): Alice commits `competing_commit`; Bob commits locally.
@@ -1758,12 +1700,11 @@ mod pq {
             .send(SendIntent::SelfUpdate {
                 group_id: pq_gid.clone(),
             })
-            .await
             .unwrap()
         else {
             panic!("expected Alice SelfUpdate");
         };
-        alice.confirm_published(alice_fork_pending).await.unwrap();
+        alice.confirm_published(alice_fork_pending).unwrap();
 
         let SendResult::GroupEvolution {
             pending: bob_fork_pending,
@@ -1772,12 +1713,11 @@ mod pq {
             .send(SendIntent::SelfUpdate {
                 group_id: pq_gid.clone(),
             })
-            .await
             .unwrap()
         else {
             panic!("expected Bob SelfUpdate");
         };
-        bob.confirm_published(bob_fork_pending).await.unwrap();
+        bob.confirm_published(bob_fork_pending).unwrap();
 
         // Drop Bob's retained epoch-2 anchor, reopen, and feed Alice's competing epoch-2 commit
         // through convergence so Bob enters `Unrecoverable` natively.
@@ -1790,7 +1730,7 @@ mod pq {
 
         let (mut bob, bob_storage, _) = open_multi_suite_on_path(&bob_db, b"rec-bob", &suites);
         bob.hydrate_all_stored_groups().unwrap();
-        let outcome = ingest_raw(&mut bob, competing_commit).await.unwrap();
+        let outcome = ingest_raw(&mut bob, competing_commit).unwrap();
         assert!(matches!(outcome, IngestOutcome::Buffered { .. }));
         let _ = bob.converge_stored_openmls_messages_at(&pq_gid, 0);
         let _ = bob.converge_stored_openmls_messages_at(&pq_gid, 60_000);
@@ -1802,7 +1742,6 @@ mod pq {
         // Bob builds a fresh PQ KeyPackage and signs the recovery Grant message using ML-DSA-44.
         let bob_recovery_kp_c = bob
             .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE)
-            .await
             .unwrap();
         let classical_source = alice
             .group_recovery_source(
@@ -1825,7 +1764,6 @@ mod pq {
                         device_signature: vec![0x11; bad_len],
                     }],
                 })
-                .await
                 .unwrap_err();
             assert!(
                 matches!(
@@ -1836,10 +1774,7 @@ mod pq {
             );
         }
 
-        let bob_recovery_kp_pq = bob
-            .fresh_key_package_for_ciphersuite(PQ_SUITE)
-            .await
-            .unwrap();
+        let bob_recovery_kp_pq = bob.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
         let pq_source = alice
             .group_recovery_source(
                 &pq_gid,
@@ -1898,7 +1833,6 @@ mod pq {
                     device_signature: tampered_sig,
                 }],
             })
-            .await
             .unwrap_err();
         assert!(
             matches!(
@@ -1925,18 +1859,14 @@ mod pq {
                     device_signature: decoded_sig,
                 }],
             })
-            .await
             .unwrap()
         else {
             panic!("expected RecoverMembers GroupEvolution");
         };
         let rec_welcomes = seal_and_bind(&mut alice, &rec_welcomes);
-        alice.confirm_published(rec_pending).await.unwrap();
+        alice.confirm_published(rec_pending).unwrap();
         assert_eq!(rec_welcomes.len(), 1);
-        assert_eq!(
-            join_raw(&mut bob, rec_welcomes[0].clone()).await.unwrap(),
-            pq_gid
-        );
+        assert_eq!(join_raw(&mut bob, rec_welcomes[0].clone()).unwrap(), pq_gid);
         assert!(
             !bob_storage.get_group(&pq_gid).unwrap().unrecoverable,
             "rejoined PQ group must clear unrecoverable flag"
@@ -1949,7 +1879,404 @@ mod pq {
             &pq_gid,
             "hello-after-pq-recovery",
             1_700_000_100,
+        );
+    }
+
+    #[test]
+    fn full_list_ciphersuites_refresh_via_self_update_and_backward_compat_classical_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice_db = dir.path().join("alice.sqlite");
+        let bob_db = dir.path().join("bob.sqlite");
+
+        // Both start classical-only on 0x0001.
+        let (mut alice, _alice_storage, _) =
+            open_multi_suite_on_path(&alice_db, b"ms-refresh-alice", &[DEFAULT_CIPHERSUITE]);
+        let (mut bob, _bob_storage, _) =
+            open_multi_suite_on_path(&bob_db, b"ms-refresh-bob", &[DEFAULT_CIPHERSUITE]);
+
+        let old_alice_kp = alice.fresh_key_package().unwrap();
+        assert!(
+            alice
+                .key_package_advertises_current_capabilities(&old_alice_kp)
+                .unwrap()
+        );
+        let bob_kp = bob.fresh_key_package().unwrap();
+
+        let (gid, welcomes) = match alice
+            .create_group(CreateGroupRequest {
+                name: "Upgradeable Classical".into(),
+                description: String::new(),
+                members: vec![bob_kp],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            })
+            .unwrap()
+        {
+            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
+                (gid, seal_and_bind(&mut alice, &welcomes))
+            }
+            other => panic!("expected FoundingGroupCreated, got {other:?}"),
+        };
+        assert_eq!(join_raw(&mut bob, welcomes[0].clone()).unwrap(), gid);
+        assert!(!alice.own_leaf_ciphersuites_stale(&gid).unwrap());
+        assert!(
+            alice
+                .own_leaf_advertises_ciphersuite(&gid, DEFAULT_CIPHERSUITE)
+                .unwrap()
+        );
+        assert!(
+            !alice
+                .own_leaf_advertises_ciphersuite(&gid, PQ_SUITE)
+                .unwrap()
+        );
+
+        // Reopen Alice with [0x0001, 0x0020] while Bob remains classical-only [0x0001].
+        drop(alice);
+        let expanded = [DEFAULT_CIPHERSUITE, PQ_SUITE];
+        let (mut alice, alice_storage, _) =
+            open_multi_suite_on_path(&alice_db, b"ms-refresh-alice", &expanded);
+
+        assert!(
+            !alice
+                .key_package_advertises_current_capabilities(&old_alice_kp)
+                .unwrap(),
+            "old 0x0001 KeyPackage must be stale once supported_ciphersuites expands"
+        );
+        let refreshed_kp = alice.fresh_key_package().unwrap();
+        assert!(
+            alice
+                .key_package_advertises_current_capabilities(&refreshed_kp)
+                .unwrap()
+        );
+        assert_eq!(
+            parse_mls_key_package(&refreshed_kp)
+                .leaf_node()
+                .capabilities()
+                .ciphersuites(),
+            &[
+                VerifiableCiphersuite::from(DEFAULT_CIPHERSUITE),
+                VerifiableCiphersuite::from(PQ_SUITE),
+            ]
+        );
+
+        // Existing group leaf is stale for ciphersuites without disturbing app_components contract.
+        assert!(alice.own_leaf_ciphersuites_stale(&gid).unwrap());
+        assert!(
+            !alice
+                .own_leaf_advertises_ciphersuite(&gid, PQ_SUITE)
+                .unwrap()
+        );
+        assert!(
+            alice
+                .own_leaf_missing_app_components(&gid)
+                .unwrap()
+                .is_empty(),
+            "own_leaf_missing_app_components keeps its AppComponentSet contract"
+        );
+
+        // SelfUpdate refreshes Alice's active leaf ciphersuites, preserving extensions,
+        // and classical-only Bob ingests + communicates seamlessly.
+        let SendResult::GroupEvolution {
+            msg: refresh_commit,
+            pending,
+            ..
+        } = alice
+            .send(SendIntent::SelfUpdate {
+                group_id: gid.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution from SelfUpdate");
+        };
+        alice.confirm_published(pending).unwrap();
+        assert!(!alice.own_leaf_ciphersuites_stale(&gid).unwrap());
+        assert!(
+            alice
+                .own_leaf_advertises_ciphersuite(&gid, PQ_SUITE)
+                .unwrap()
+        );
+        assert_eq!(
+            load_mls_group(&alice_storage, &gid)
+                .own_leaf_node()
+                .unwrap()
+                .capabilities()
+                .ciphersuites(),
+            &[
+                VerifiableCiphersuite::from(DEFAULT_CIPHERSUITE),
+                VerifiableCiphersuite::from(PQ_SUITE),
+            ]
+        );
+
+        deliver_and_settle_commit(&mut bob, &gid, refresh_commit);
+        exchange_message_and_self_update(
+            &mut bob,
+            &mut alice,
+            &mut [],
+            &gid,
+            "classical-peer-still-ok",
+            1_700_000_200,
+        );
+
+        // Dropping PQ_SUITE back to [0x0001] marks the leaf stale again and SelfUpdate removes it.
+        drop(alice);
+        let (mut alice, alice_storage, _) =
+            open_multi_suite_on_path(&alice_db, b"ms-refresh-alice", &[DEFAULT_CIPHERSUITE]);
+        assert!(alice.own_leaf_ciphersuites_stale(&gid).unwrap());
+        assert!(
+            alice
+                .own_leaf_advertises_ciphersuite(&gid, PQ_SUITE)
+                .unwrap()
+        );
+        let SendResult::GroupEvolution {
+            msg: downgrade_commit,
+            pending,
+            ..
+        } = alice
+            .send(SendIntent::SelfUpdate {
+                group_id: gid.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution from SelfUpdate");
+        };
+        alice.confirm_published(pending).unwrap();
+        assert!(!alice.own_leaf_ciphersuites_stale(&gid).unwrap());
+        assert!(
+            !alice
+                .own_leaf_advertises_ciphersuite(&gid, PQ_SUITE)
+                .unwrap()
+        );
+        assert_eq!(
+            load_mls_group(&alice_storage, &gid)
+                .own_leaf_node()
+                .unwrap()
+                .capabilities()
+                .ciphersuites(),
+            &[VerifiableCiphersuite::from(DEFAULT_CIPHERSUITE)]
+        );
+        deliver_and_settle_commit(&mut bob, &gid, downgrade_commit);
+    }
+
+    #[test]
+    fn sibling_leaf_advertises_ciphersuite_reflects_device_group_self_update_and_preserves_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_db = dir.path().join("primary.sqlite");
+        let sibling_db = dir.path().join("sibling.sqlite");
+
+        let (mut primary, _primary_storage, _) = open_multi_suite_on_path_with_components(
+            &primary_db,
+            b"shared-account",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID],
+        );
+        let (mut sibling, _sibling_storage, _) = open_multi_suite_on_path_with_components(
+            &sibling_db,
+            b"shared-account",
+            &[DEFAULT_CIPHERSUITE],
+            &[ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID],
+        );
+
+        let primary_slot: DeviceSlotId = [0x11; 32];
+        let sibling_slot: DeviceSlotId = [0x22; 32];
+        for (engine, slot) in [(&mut primary, primary_slot), (&mut sibling, sibling_slot)] {
+            let mut lifecycle = KeyPackageLifecycleState::slot_only(hex::encode(slot));
+            let _ = engine
+                .stage_key_package_replacement_for_ciphersuite(
+                    &mut lifecycle,
+                    SystemWallClock.now(),
+                    3600,
+                    Vec::new(),
+                    DEFAULT_CIPHERSUITE,
+                )
+                .unwrap();
+            lifecycle.phase = MaintenancePhase::Complete;
+            engine
+                .promote_key_package_lifecycle_for_ciphersuite(&[], &lifecycle, DEFAULT_CIPHERSUITE)
+                .unwrap();
+        }
+        let mut devices = std::collections::BTreeMap::new();
+        devices.insert(
+            primary_slot,
+            DeviceEntryV1 {
+                label: "Primary".into(),
+                tag_signature_key: Some(
+                    primary
+                        .own_signature_key_for_ciphersuite(DEFAULT_CIPHERSUITE)
+                        .unwrap(),
+                ),
+                ..DeviceEntryV1::default()
+            },
+        );
+        let mut roster = DeviceRosterV1 {
+            leaf_tag_key: [0x79; 32].into(),
+            devices,
+            ..DeviceRosterV1::default()
+        };
+
+        let (device_gid, _) = primary
+            .create_group_with_ciphersuite(
+                CreateGroupRequest {
+                    name: "Device Group".into(),
+                    description: String::new(),
+                    members: vec![],
+                    required_features: vec![],
+                    app_components: vec![AppComponentData {
+                        component_id: DEVICE_ROSTER_COMPONENT_ID,
+                        data: encode_device_roster_v1(&roster).unwrap(),
+                    }],
+                    initial_admins: vec![],
+                },
+                DEFAULT_CIPHERSUITE,
+            )
+            .unwrap();
+        primary
+            .set_device_tag_group(Some(device_gid.clone()))
+            .unwrap();
+
+        let sibling_kp = sibling.fresh_key_package().unwrap();
+        let sibling_kp_ref = hex::decode(
+            cgka_engine::key_package_metadata(&sibling_kp)
+                .unwrap()
+                .key_package_ref_hex,
         )
-        .await;
+        .unwrap();
+        sibling
+            .expect_device_group_welcome(&DeviceGroupWelcomeExpectation {
+                group_id: device_gid.clone(),
+                sender_signature_key: primary.own_signature_key(),
+                key_package_ref: sibling_kp_ref.clone(),
+                expires_at: u64::MAX,
+            })
+            .unwrap();
+        let sibling_entry = DeviceEntryV1 {
+            label: "Sibling".into(),
+            announced_key_package: Some(sibling_kp_ref),
+            tag_signature_key: Some(
+                sibling
+                    .own_signature_key_for_ciphersuite(DEFAULT_CIPHERSUITE)
+                    .unwrap(),
+            ),
+            ..DeviceEntryV1::default()
+        };
+        roster.devices.insert(sibling_slot, sibling_entry.clone());
+        let roster_update = encode_device_roster_update_v1(
+            &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
+                sibling_slot,
+                sibling_entry,
+            )])
+            .unwrap(),
+        )
+        .unwrap();
+
+        let SendResult::GroupEvolution {
+            msg: _,
+            welcomes,
+            pending,
+        } = primary
+            .send(SendIntent::LinkDevice {
+                group_id: device_gid.clone(),
+                key_package: sibling_kp,
+                roster_update,
+                deliver_until: Timestamp(u64::MAX),
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution from LinkDevice");
+        };
+        primary.confirm_published(pending).unwrap();
+        let welcomes = seal_and_bind(&mut primary, &welcomes);
+        assert_eq!(
+            join_raw(&mut sibling, welcomes[0].clone()).unwrap(),
+            device_gid
+        );
+        sibling
+            .set_device_tag_group(Some(device_gid.clone()))
+            .unwrap();
+
+        // Sibling self-updates while classical-only so its device-group leaf carries
+        // a valid device tag for `sibling_slot` advertising only `0x0001`.
+        let SendResult::GroupEvolution {
+            msg: classical_tag_update,
+            pending,
+            ..
+        } = sibling
+            .send(SendIntent::SelfUpdate {
+                group_id: device_gid.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution from sibling classical SelfUpdate");
+        };
+        sibling.confirm_published(pending).unwrap();
+        deliver_and_settle_commit(&mut primary, &device_gid, classical_tag_update);
+        assert!(
+            primary
+                .sibling_leaf_advertises_ciphersuite(
+                    &device_gid,
+                    &roster,
+                    &sibling_slot,
+                    DEFAULT_CIPHERSUITE
+                )
+                .unwrap()
+        );
+        assert!(
+            !primary
+                .sibling_leaf_advertises_ciphersuite(&device_gid, &roster, &sibling_slot, PQ_SUITE)
+                .unwrap()
+        );
+
+        // Reopen sibling with [0x0001, 0x0020] and self-update in the device group.
+        drop(sibling);
+        let (mut sibling, sibling_storage, _) = open_multi_suite_on_path_with_components(
+            &sibling_db,
+            b"shared-account",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID],
+        );
+        sibling
+            .set_device_tag_group(Some(device_gid.clone()))
+            .unwrap();
+        assert!(sibling.own_leaf_ciphersuites_stale(&device_gid).unwrap());
+        let SendResult::GroupEvolution {
+            msg: sibling_refresh,
+            pending,
+            ..
+        } = sibling
+            .send(SendIntent::SelfUpdate {
+                group_id: device_gid.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution from sibling SelfUpdate");
+        };
+        sibling.confirm_published(pending).unwrap();
+        assert!(!sibling.own_leaf_ciphersuites_stale(&device_gid).unwrap());
+        assert_eq!(
+            device_tag_claim(
+                load_mls_group(&sibling_storage, &device_gid)
+                    .own_leaf_node()
+                    .unwrap(),
+                &roster
+            ),
+            DeviceTagClaim::Device(sibling_slot)
+        );
+
+        deliver_and_settle_commit(&mut primary, &device_gid, sibling_refresh);
+        assert!(
+            primary
+                .sibling_leaf_advertises_ciphersuite(&device_gid, &roster, &sibling_slot, PQ_SUITE)
+                .unwrap()
+        );
+        assert!(
+            primary
+                .sibling_leaf_advertises_ciphersuite(
+                    &device_gid,
+                    &roster,
+                    &sibling_slot,
+                    DEFAULT_CIPHERSUITE
+                )
+                .unwrap()
+        );
     }
 }
