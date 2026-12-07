@@ -124,12 +124,21 @@ pub fn set_network_policy(
         }
         return Err(error.into());
     }
+    if let Err(error) = proxy::set_network_policy(policy) {
+        if let Some(id) = &new_id {
+            let _ = secrets.clear(id);
+        }
+        if let Some(previous) = &previous {
+            let _ = storage.set_network_policy(previous);
+        }
+        return Err(config_error(error));
+    }
     if let Some(old) = previous.and_then(|stored| stored.credential_id)
         && new_id.as_ref() != Some(&old)
     {
         let _ = secrets.clear(&old);
     }
-    proxy::set_network_policy(policy).map_err(config_error)
+    Ok(())
 }
 
 /// Install the root's saved policy before constructing any client. No saved
@@ -154,5 +163,7 @@ pub(crate) fn config_error(detail: &'static str) -> AppError {
 
 fn persist_lock() -> std::sync::MutexGuard<'static, ()> {
     static PERSIST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    PERSIST.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    PERSIST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

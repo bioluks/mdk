@@ -101,6 +101,10 @@ fn status_from_network_error(error: marmot_uniffi::MarmotKitError) -> MarmotStat
             crate::status::set_last_error(details);
             MarmotStatus::InvalidArgument
         }
+        marmot_uniffi::MarmotKitError::KeystoreUnavailable { details } => {
+            crate::status::set_last_error(details);
+            MarmotStatus::NetworkPolicyUnavailable
+        }
         error => status_from_error(&error),
     }
 }

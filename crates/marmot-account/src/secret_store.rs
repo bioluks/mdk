@@ -363,9 +363,9 @@ impl NetworkPolicySecrets {
         // Length prefixes avoid delimiter collisions and preserve empty fields.
         let secret = Zeroizing::new(format!(
             "network-policy-credential-v1:{}:{}:{}:{}",
-            username.len(),
+            username.as_bytes().len(),
             username,
-            password.len(),
+            password.as_bytes().len(),
             password
         ));
         write_keyring_secret(&self.service_name, credential_id, secret.as_str())
@@ -481,6 +481,10 @@ mod tests {
         let (username, password) = store.read("credential-1").unwrap().unwrap();
         assert_eq!(username.as_str(), "user:name");
         assert_eq!(password.as_str(), "p@ss:word\nwith\u{0}bytes");
+        store.write("credential-1", "üser", "päss").unwrap();
+        let (username, password) = store.read("credential-1").unwrap().unwrap();
+        assert_eq!(username.as_str(), "üser");
+        assert_eq!(password.as_str(), "päss");
 
         store.write("credential-1", "", "").unwrap();
         let (username, password) = store.read("credential-1").unwrap().unwrap();
@@ -494,13 +498,11 @@ mod tests {
         store.write("credential", "user", "password").unwrap();
         let entry = store.entry_for_credential("credential").unwrap();
         entry
-            .set_password(&format!(
-                "network-policy-credential-v1:{}:x",
-                usize::MAX
-            ))
+            .set_password(&format!("network-policy-credential-v1:{}:x", usize::MAX))
             .unwrap();
         assert!(store.read("credential").is_err());
     }
+    #[test]
     fn network_policy_secrets_clear_is_idempotent_and_scoped() {
         let store = network_policy_store();
         store.write("one", "user", "password").unwrap();

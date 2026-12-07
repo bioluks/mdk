@@ -397,7 +397,8 @@ async fn authenticate_tor_proxy(
     stream.write_all(greeting).await?;
     let mut method = [0; 2];
     stream.read_exact(&mut method).await?;
-    if method[0] != 5 || !matches!(method[1], 0) && !(authenticated && method[1] == 2) {
+    let expected = if authenticated { 2 } else { 0 };
+    if method != [5, expected] {
         return Err(proxy_error("Tor SOCKS5 authentication method rejected"));
     }
     if method[1] == 2 {
@@ -1168,6 +1169,31 @@ mod tests {
         (addr, server)
     }
 
+    #[tokio::test]
+    async fn tor_resolve_rejects_a_no_auth_reply_when_credentials_were_offered() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut hello = [0; 4];
+            stream.read_exact(&mut hello).await.unwrap();
+            stream.write_all(b"\x05\x00").await.unwrap();
+        });
+        let proxy = ProxyConfig {
+            addr,
+            credentials: credentials(
+                Zeroizing::new("u".to_owned()),
+                Zeroizing::new("p".to_owned()),
+            )
+            .unwrap(),
+            tor_egress: true,
+        };
+        let error = resolve_tor_host(&proxy, "relay.example", 443)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        server.await.unwrap();
+    }
     #[tokio::test]
     async fn tor_resolve_authenticates_and_accepts_only_public_ipv4() {
         let (addr, server) = fake_tor_resolve(b"\x05\x00\x00\x01\x08\x08\x08\x08\x00\x00").await;
