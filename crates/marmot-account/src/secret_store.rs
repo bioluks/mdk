@@ -363,9 +363,9 @@ impl NetworkPolicySecrets {
         // Length prefixes avoid delimiter collisions and preserve empty fields.
         let secret = Zeroizing::new(format!(
             "network-policy-credential-v1:{}:{}:{}:{}",
-            username.as_bytes().len(),
+            username.len(),
             username,
-            password.as_bytes().len(),
+            password.len(),
             password
         ));
         write_keyring_secret(&self.service_name, credential_id, secret.as_str())
