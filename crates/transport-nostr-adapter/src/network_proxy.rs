@@ -1500,6 +1500,7 @@ mod tests {
         assert!(proxy.validate().is_err());
         assert!(parse_proxy("[fe80::1]:9050").is_ok());
     }
+    #[tokio::test]
     async fn native_wss_client_hello_offers_x25519mlkem768_first() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

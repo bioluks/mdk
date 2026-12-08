@@ -218,6 +218,10 @@ pub unsafe extern "C" fn marmot_check_network_policy(
             Err(status) => return status,
         };
         let outcome = marmot_uniffi::check_network_policy(policy);
+        if outcome == marmot_uniffi::NetworkCheckOutcomeFfi::InvalidCandidate {
+            crate::status::set_last_error("invalid network policy candidate");
+            return MarmotStatus::InvalidArgument;
+        }
         out_outcome.write(outcome.into());
         MarmotStatus::Ok
     })
